@@ -1,0 +1,867 @@
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto'
+import { join } from 'node:path'
+import type {
+  Account,
+  AccountProxyUpdate,
+  Approval,
+  ConnectorReport,
+  CreateAccount,
+  DispatchApiStatus,
+  DispatchApiTokenResponse,
+  DispatchSubmitRequest,
+  DispatchSubmitResponse,
+  DurableEvent,
+  ImportMuseCookie,
+  SyncCursor,
+  Task,
+} from '@muse/shared'
+import type { z } from 'zod'
+import { Store } from '../db/store.js'
+import { MockDriver, eventBase, now } from '../drivers/mock.js'
+import { ConnectorDriver } from '../drivers/adapters.js'
+import { BridgeError, type BridgeTransport } from '../drivers/muse/bridge.js'
+import { RealProtocolDriver } from '../drivers/muse/protocol.js'
+import { ProxyPreferences } from '../drivers/muse/proxy.js'
+import { DpapiVault, Preferences, type Vault } from '../vault/index.js'
+import { ActivityEngine } from './activity.js'
+import { Dispatcher } from './dispatch.js'
+import { Hub, Journal } from './events.js'
+import { Registry } from './registry.js'
+import { backoff, GapDetector } from './recovery.js'
+import { Scheduler } from './scheduler.js'
+
+export type Options = {
+  dir: string
+  vault?: Vault
+  mock?: MockDriver
+  bridge?: BridgeTransport
+  background?: boolean
+  jitter?: number
+  seed?: boolean
+  connectorTimeoutMs?: number
+  connectorLeaseMs?: number
+}
+export class Fleet {
+  readonly db: Store
+  readonly prefs: Preferences
+  readonly proxyPrefs: ProxyPreferences
+  readonly mock: MockDriver
+  readonly protocol: RealProtocolDriver
+  readonly connector: ConnectorDriver
+  readonly registry: Registry
+  readonly hub: Hub
+  readonly journal: Journal
+  readonly dispatch: Dispatcher
+  readonly activity: ActivityEngine
+  readonly scheduler: Scheduler
+  private timers = new Set<NodeJS.Timeout>()
+  private retryTimers = new Map<string, NodeJS.Timeout>()
+  private subscriptions = new Map<string, AbortController>()
+  private beats = new Map<string, string>()
+  private connectorSeen = new Map<string, number>()
+  private syncing = new Set<string>()
+  private gap = new GapDetector()
+  private closed = false
+  private tickCount = 0
+  private connectorTimeoutMs: number
+  constructor(readonly options: Options) {
+    const { dir, vault = new DpapiVault(join(dir, 'vault')) } = options
+    this.connectorTimeoutMs = options.connectorTimeoutMs ?? 120_000
+    this.db = new Store(join(dir, 'fleet.db'))
+    this.prefs = new Preferences(join(dir, 'settings.json'), vault)
+    this.proxyPrefs = new ProxyPreferences(dir, vault)
+    this.mock = options.mock ?? new MockDriver(dir)
+    this.protocol = new RealProtocolDriver(vault, this.db, this.proxyPrefs, dir, {
+      bridge: options.bridge,
+    })
+    this.connector = new ConnectorDriver(vault, this.db, options.connectorLeaseMs ?? 60_000)
+    this.registry = new Registry(this.db, {
+      mock: this.mock,
+      protocol: this.protocol,
+      connector: this.connector,
+    })
+    this.hub = new Hub(() => this.accounts())
+    this.journal = new Journal(this.db, this.hub)
+    this.dispatch = new Dispatcher(this.journal, this.registry, options.jitter)
+    this.activity = new ActivityEngine(this.db, () => this.prefs.value.timezone)
+    this.scheduler = new Scheduler(this.db, () => this.prefs.value.timezone, {
+      dailyDigest: async () => {
+        const res = await this.activity.rebuild()
+        const done = res.items.reduce((n, i) => n + i.completed, 0)
+        const anom = res.items.filter((i) => i.anomalies.length).length
+        this.hub.emit({ type: 'refresh', resource: 'daily' })
+        return `${res.date} 日报已归档：完成 ${done} 项，异常 ${anom} 个账号`
+      },
+      healthCheck: async () => {
+        const all = this.accounts()
+        let reconciled = 0
+        for (const a of all) {
+          if (a.execution === 'delivery_uncertain' || a.freshness === 'stale') {
+            await this.reconcile(a.accountId).catch(() => {})
+            reconciled++
+          }
+        }
+        const online = all.filter((a) => a.connection === 'online').length
+        const offline = all.length - online
+        return `巡检 ${all.length} 节点：在线 ${online}，离线 ${offline}，触发对账 ${reconciled} 次`
+      },
+      onChanged: () => this.hub.emit({ type: 'refresh', resource: 'schedules' }),
+    })
+  }
+  accounts() {
+    return this.registry
+      .list()
+      .map((a) => ({
+        ...a,
+        observedAt:
+          a.connection === 'online' && a.freshness === 'live'
+            ? (this.beats.get(a.accountId) ?? a.observedAt)
+            : a.observedAt,
+      }))
+  }
+  async start() {
+    await this.prefs.load()
+    await this.proxyPrefs.load()
+    if (this.options.seed !== false)
+      await this.db.write(() => this.registry.seed(this.journal, this.prefs.value.timezone), true)
+    await this.db.write(() => this.scheduler.seedDefaults(), true)
+    await this.dispatch.recover()
+
+    // Reset any stale persisted `online` protocol accounts before pumping queued tasks!
+    await this.db.write(() => {
+      for (const a of this.registry.list()) {
+        if (a.driver === 'protocol' && a.connection === 'online') {
+          this.journal.append({
+            ...eventBase(a.accountId),
+            kind: 'connection',
+            connection: 'unavailable',
+            freshness: 'unknown',
+          })
+        }
+      }
+    }, true)
+
+    let protocolIndex = 0
+    for (const account of this.registry.list()) {
+      const id = account.accountId
+      if (account.driver === 'protocol' && account.connection !== 'auth_required') {
+        if (this.options.background !== false && (await this.protocol.hasAuthorizedSession(id))) {
+          const delay = protocolIndex++ * 400
+          const timer = setTimeout(() => {
+            this.timers.delete(timer)
+            if (!this.closed) void this.connectProtocol(id).catch(() => {})
+          }, delay)
+          this.timers.add(timer)
+        }
+        continue
+      }
+      if (account.driver !== 'mock' || account.connection === 'auth_required') continue
+      this.mock.restoreCursor(id, this.cursor(id)?.position ?? 0)
+      if (account.connection === 'online') await this.listen(account)
+      if (account.taskId && ['running', 'waiting_approval'].includes(account.execution)) {
+        const task = this.db.one<Task & { idempotencyKey: string }>(
+          'SELECT t.*,a.idempotencyKey FROM tasks t JOIN dispatch_attempts a ON t.id=a.taskId WHERE t.id=?',
+          account.taskId,
+        )!
+        const approval = this.db.one<Approval>(
+          'SELECT * FROM approvals WHERE taskId=? ORDER BY createdAt DESC LIMIT 1',
+          task.id,
+        )
+        this.mock.resume(
+          {
+            taskId: task.id,
+            accountId: id,
+            instruction: task.instruction,
+            idempotencyKey: task.idempotencyKey,
+          },
+          approval?.status === 'pending' ? approval : undefined,
+          approval?.status === 'approved',
+        )
+      }
+      if (account.connection !== 'online' && this.options.background !== false) this.retry(id, 0, 15000)
+    }
+    this.dispatch.pump()
+    if (this.options.background !== false) this.timers.add(setInterval(() => this.tick(), 5000))
+    return this
+  }
+  private async listen(a: Account) {
+    const id = a.accountId
+    const driver = this.registry.drivers[a.driver]
+    this.subscriptions.get(id)?.abort()
+    await driver.connect(id)
+    if (this.closed || !driver.capabilities().liveEvents) return
+    const controller = new AbortController()
+    this.subscriptions.set(id, controller)
+    const read = async () => {
+      for await (const event of driver.subscribe(id, controller.signal)) {
+        if (controller.signal.aborted || this.closed) return
+        if (event.accountId !== id) throw new Error('错配账号')
+        if (event.kind === 'heartbeat') this.beats.set(id, event.at)
+        else void this.journal.ingest(event).catch(() => console.warn('事件写入失败'))
+      }
+    }
+    void read()
+      .catch(() => {})
+      .finally(() => {
+        if (!this.closed && !controller.signal.aborted) void this.reconnect(id, 0)
+      })
+  }
+  async create(input: z.infer<typeof CreateAccount>) {
+    const id = await this.db.write(() => {
+      const id = this.registry.insert(input)
+      this.db.afterCommit(this.hub.snapshot)
+      return id
+    }, true)
+    const account = this.registry.get(id)
+    if (account.driver === 'mock') await this.listen(account)
+    return account
+  }
+  async tag(id: string, tags: string[]) {
+    return this.db.write(() => {
+      this.db.run('UPDATE accounts SET tags=? WHERE accountId=?', JSON.stringify(tags), id)
+      this.db.afterCommit(this.hub.snapshot)
+      return this.registry.get(id)
+    }, true)
+  }
+  async reauth(id: string) {
+    const a = this.registry.get(id)
+    const pendingRetry = this.retryTimers.get(id)
+    if (pendingRetry) {
+      clearTimeout(pendingRetry)
+      this.timers.delete(pendingRetry)
+      this.retryTimers.delete(id)
+    }
+    this.subscriptions.get(id)?.abort()
+    this.connectorSeen.delete(id)
+    if (a.driver === 'connector') {
+      await this.connector.revokeToken(id)
+    } else if (a.driver === 'protocol') {
+      await this.protocol.browser.cancelLogin(id)
+    }
+    await this.registry.drivers[a.driver].disconnect(id)
+    await this.journal.ingest({
+      ...eventBase(id),
+      kind: 'connection',
+      connection: 'auth_required',
+      freshness: 'stale',
+    })
+    return this.registry.get(id)
+  }
+  async connectProtocol(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    try {
+      await this.protocol.connect(id)
+      await this.reconcile(id, true)
+      await this.journal.ingest({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'online',
+        freshness: 'reconciled',
+      })
+      this.dispatch.pump()
+      return this.registry.get(id)
+    } catch (err) {
+      if (err instanceof BridgeError && err.code === 'AUTH_EXPIRED') {
+        await this.journal.ingest({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'auth_required',
+          freshness: 'stale',
+        })
+      }
+      throw err
+    }
+  }
+  async protocolInfo(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.getAccountInfo(id)
+  }
+  async protocolSessions(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.listSessions(id)
+  }
+  async protocolChatHistory(id: string, sessionId?: string, limit = 40) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.getChatHistory(id, sessionId, limit)
+  }
+  async protocolSendChat(id: string, text: string, sessionId?: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    if (a.connection === 'auth_required') throw new Error('该账号需要重新登录后才能发送消息')
+    return this.protocol.sendDirectChat(id, text, sessionId)
+  }
+  async protocolCancelChat(id: string, sessionId?: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.cancelChat(id, sessionId)
+  }
+  async protocolMedia(id: string, refPath: string, mimeHint?: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.fetchMedia(id, refPath, mimeHint)
+  }
+  async protocolBrowserTasks(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.listBrowserTasks(id)
+  }
+  async protocolBrowserPreview(id: string, taskId: string, sha256Hex: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.fetchBrowserPreview(id, taskId, sha256Hex)
+  }
+  async dispatchApiStatus(): Promise<DispatchApiStatus> {
+    const hash = await this.prefs.vault.get('dispatch-api-key-hash')
+    const createdAt = (await this.prefs.vault.get('dispatch-api-key-at')) ?? null
+    return {
+      enabled: Boolean(hash),
+      createdAt: hash ? createdAt : null,
+      endpoint: '/api/dispatch/submit',
+      previewEndpoint: '/api/batches/preview',
+      dispatchEndpoint: '/api/batches/dispatch',
+      statusEndpointTemplate: '/api/batches/:id',
+    }
+  }
+  async issueDispatchApiKey(): Promise<DispatchApiTokenResponse> {
+    const token = 'md_' + randomBytes(24).toString('hex')
+    const hash = createHash('sha256').update(token).digest('hex')
+    const createdAt = now()
+    await this.prefs.vault.set('dispatch-api-key-hash', hash)
+    await this.prefs.vault.set('dispatch-api-key-at', createdAt)
+    return { token, createdAt, endpoint: '/api/dispatch/submit' }
+  }
+  async revokeDispatchApiKey(): Promise<{ ok: boolean }> {
+    await this.prefs.vault.delete('dispatch-api-key-hash')
+    await this.prefs.vault.delete('dispatch-api-key-at')
+    return { ok: true }
+  }
+  async verifyDispatchApiKey(authHeader?: string, xApiKey?: string): Promise<boolean> {
+    const stored = await this.prefs.vault.get('dispatch-api-key-hash')
+    if (!stored) return false
+    const raw =
+      (xApiKey && xApiKey.trim()) ||
+      (authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : '')
+    if (!raw) return false
+    const incoming = createHash('sha256').update(raw).digest('hex')
+    const a = Buffer.from(stored, 'utf8')
+    const b = Buffer.from(incoming, 'utf8')
+    return a.length === b.length && timingSafeEqual(a, b)
+  }
+  async submitExternalDispatch(
+    authHeader: string | undefined,
+    xApiKey: string | undefined,
+    input: DispatchSubmitRequest,
+  ): Promise<DispatchSubmitResponse> {
+    const ok = await this.verifyDispatchApiKey(authHeader, xApiKey)
+    if (!ok) throw new Error('分发 API Key 无效或未启用')
+    const { dryRun, ...previewReq } = input
+    const preview = await this.dispatch.previewBatch(previewReq, {
+      includeConfirmToken: true,
+      routePrefix: '[API] ',
+    })
+    if (dryRun) {
+      return { dryRun: true, batch: preview, statusUrl: '/api/batches/' + preview.id }
+    }
+    const dispatched = await this.dispatch.dispatchBatch(preview.id, preview.confirmToken)
+    return { dryRun: false, batch: dispatched, statusUrl: '/api/batches/' + dispatched.id }
+  }
+  async importMuseCookie(id: string, input: ImportMuseCookie) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    const info = await this.protocol.importCookie(id, input, 'manual')
+    await this.journal.ingest({
+      ...eventBase(id),
+      kind: 'connection',
+      connection: 'online',
+      freshness: 'reconciled',
+    })
+    this.dispatch.pump()
+    return { account: this.registry.get(id), protocol: info }
+  }
+  async updateAccountProxy(id: string, update: AccountProxyUpdate) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.updateAccountProxy(id, update)
+  }
+  async startBrowserLogin(id: string, browser: 'auto' | 'chrome' | 'edge' = 'auto') {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    const info = await this.protocol.getAccountInfo(id)
+    const eff = await this.proxyPrefs.resolveEffective(info.proxyMode, id)
+    return this.protocol.browser.startLogin(id, browser, eff.proxyUrl, async (cookie, expiresAt) => {
+      await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
+      await this.journal.ingest({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'online',
+        freshness: 'reconciled',
+      })
+      this.dispatch.pump()
+    })
+  }
+  async cancelBrowserLogin(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    await this.protocol.browser.cancelLogin(id)
+    return this.protocol.getAccountInfo(id)
+  }
+  async refreshProtocolAuth(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    const info = await this.protocol.getAccountInfo(id)
+    if (!info.hasProfile) {
+      throw new Error('该账号尚未通过独立浏览器登录，请先执行一次一键浏览器登录或手动导入 Cookie')
+    }
+    const eff = await this.proxyPrefs.resolveEffective(info.proxyMode, id)
+    const ok = await this.protocol.browser.headlessRefresh(id, eff.proxyUrl, async (cookie, expiresAt) => {
+      await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
+    })
+    if (!ok) {
+      await this.journal.ingest({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'auth_required',
+        freshness: 'stale',
+      })
+      throw new Error('静默续期未获取到有效登录态（可能遇到验证码或已登出），请使用一键浏览器手动重登')
+    }
+    await this.journal.ingest({
+      ...eventBase(id),
+      kind: 'connection',
+      connection: 'online',
+      freshness: 'reconciled',
+    })
+    this.dispatch.pump()
+    return { account: this.registry.get(id), protocol: await this.protocol.getAccountInfo(id) }
+  }
+  async restoreAuth(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver === 'mock') {
+      await this.listen(a)
+      await this.reconcile(id, true)
+      await this.journal.ingest({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'online',
+        freshness: 'live',
+      })
+    } else if (a.driver === 'connector') {
+      if (!(await this.connector.hasToken(id))) {
+        throw new Error('请先签发新的 Connector 令牌并完成客户端握手')
+      }
+      await this.journal.ingest({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'unavailable',
+        freshness: 'unknown',
+      })
+    } else {
+      return this.connectProtocol(id)
+    }
+    this.dispatch.pump()
+    return this.registry.get(id)
+  }
+  async removeAccount(id: string) {
+    const a = this.registry.get(id)
+    if (['running', 'dispatching', 'queued', 'waiting_approval', 'delivery_uncertain'].includes(a.execution)) {
+      throw new Error('账号存在进行中、待审批或待核查任务，无法删除')
+    }
+    const pendingRetry = this.retryTimers.get(id)
+    if (pendingRetry) {
+      clearTimeout(pendingRetry)
+      this.timers.delete(pendingRetry)
+      this.retryTimers.delete(id)
+    }
+    this.subscriptions.get(id)?.abort()
+    this.subscriptions.delete(id)
+    this.beats.delete(id)
+    this.connectorSeen.delete(id)
+    this.hub.clearStream(id)
+    await this.registry.drivers[a.driver].disconnect(id).catch(() => {})
+    await this.connector.revokeToken(id).catch(() => {})
+    await this.protocol.cleanupAccount(id).catch(() => {})
+    await this.db.write(() => {
+      this.db.run('DELETE FROM protocol_attempts WHERE accountId=?', id)
+      this.db.run('DELETE FROM protocol_accounts WHERE accountId=?', id)
+      this.db.run('DELETE FROM connector_outbox WHERE accountId=?', id)
+      this.db.run('DELETE FROM connector_events WHERE accountId=?', id)
+      this.db.run('DELETE FROM batch_assignments WHERE accountId=?', id)
+      this.db.run(
+        'DELETE FROM dispatch_attempts WHERE taskId IN (SELECT id FROM tasks WHERE accountId=?)',
+        id,
+      )
+      this.db.run(
+        'DELETE FROM artifacts WHERE taskId IN (SELECT id FROM tasks WHERE accountId=?)',
+        id,
+      )
+      this.db.run(
+        'DELETE FROM task_digests WHERE taskId IN (SELECT id FROM tasks WHERE accountId=?)',
+        id,
+      )
+      this.db.run('DELETE FROM approvals WHERE accountId=?', id)
+      this.db.run('DELETE FROM events WHERE accountId=?', id)
+      this.db.run('DELETE FROM sync_cursors WHERE accountId=?', id)
+      this.db.run('DELETE FROM daily_digests WHERE accountId=?', id)
+      this.db.run('UPDATE account_state SET taskId=NULL WHERE accountId=?', id)
+      this.db.run('DELETE FROM tasks WHERE accountId=?', id)
+      this.db.run('DELETE FROM account_state WHERE accountId=?', id)
+      this.db.run('DELETE FROM accounts WHERE accountId=?', id)
+      this.db.afterCommit(this.hub.snapshot)
+    }, true)
+    return { ok: true }
+  }
+  async clearMockAccounts() {
+    const mocks = this.registry.list().filter((a) => a.driver === 'mock')
+    for (const a of mocks) {
+      const pendingRetry = this.retryTimers.get(a.accountId)
+      if (pendingRetry) {
+        clearTimeout(pendingRetry)
+        this.timers.delete(pendingRetry)
+        this.retryTimers.delete(a.accountId)
+      }
+      this.subscriptions.get(a.accountId)?.abort()
+      this.subscriptions.delete(a.accountId)
+      this.beats.delete(a.accountId)
+      this.hub.clearStream(a.accountId)
+      await this.mock.disconnect(a.accountId).catch(() => {})
+    }
+    const removed = await this.db.write(() => {
+      const ids = this.db
+        .all<{ accountId: string }>("SELECT accountId FROM accounts WHERE driver='mock'")
+        .map((r) => r.accountId)
+      if (!ids.length) return 0
+      const mockTaskFilter = "SELECT id FROM tasks WHERE accountId IN (SELECT accountId FROM accounts WHERE driver='mock')"
+      const mockAcctFilter = "SELECT accountId FROM accounts WHERE driver='mock'"
+      this.db.run(`DELETE FROM batch_assignments WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM dispatch_attempts WHERE taskId IN (${mockTaskFilter})`)
+      this.db.run(`DELETE FROM artifacts WHERE taskId IN (${mockTaskFilter})`)
+      this.db.run(`DELETE FROM task_digests WHERE taskId IN (${mockTaskFilter})`)
+      this.db.run(`DELETE FROM approvals WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM events WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM sync_cursors WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM daily_digests WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`UPDATE account_state SET taskId=NULL WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM tasks WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run(`DELETE FROM account_state WHERE accountId IN (${mockAcctFilter})`)
+      this.db.run("DELETE FROM accounts WHERE driver='mock'")
+      // Remove orphaned mock-only batches that have no remaining tasks
+      this.db.run(
+        `DELETE FROM batch_summaries WHERE batchId IN (
+          SELECT id FROM batches WHERE id NOT IN (SELECT DISTINCT batchId FROM tasks)
+        )`,
+      )
+      this.db.run(
+        `DELETE FROM batch_confirmations WHERE batchId IN (
+          SELECT id FROM batches WHERE id NOT IN (SELECT DISTINCT batchId FROM tasks)
+        )`,
+      )
+      this.db.run(
+        'DELETE FROM batches WHERE id NOT IN (SELECT DISTINCT batchId FROM tasks)',
+      )
+      this.db.afterCommit(this.hub.snapshot)
+      this.db.afterCommit(this.hub.approvals)
+      this.db.afterCommit(() => this.hub.emit({ type: 'refresh', resource: 'batches' }))
+      this.db.afterCommit(() => this.hub.emit({ type: 'refresh', resource: 'daily' }))
+      return ids.length
+    }, true)
+    return { ok: true, removed }
+  }
+  async issueConnectorToken(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    const token = await this.connector.issueToken(id)
+    // Issuing a token does NOT mark the account online; wait for first authenticated handshake.
+    await this.journal.ingest({
+      ...eventBase(id),
+      kind: 'connection',
+      connection: 'unavailable',
+      freshness: 'unknown',
+    })
+    return {
+      accountId: id,
+      token,
+      pullUrl: `/api/connector/${id}/pull-task`,
+      reportUrl: `/api/connector/${id}/report`,
+    }
+  }
+  async connectorPull(id: string, authHeader: string | undefined) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    if (a.connection === 'auth_required' || !(await this.connector.verifyToken(id, authHeader)))
+      throw new Error('Connector 令牌无效')
+    const seenAt = Date.now()
+    this.connectorSeen.set(id, seenAt)
+    const next = await this.connector.pullNext(id)
+    // Avoid WAL/SSE event storm on idle polls: only write a durable connection event on state change!
+    await this.db.write(() => {
+      if (a.connection !== 'online') {
+        this.journal.append({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'online',
+          freshness: 'reconciled',
+        })
+      } else {
+        this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+      }
+      if (next) {
+        this.journal.append({
+          ...eventBase(id),
+          taskId: next.taskId,
+          kind: 'step',
+          step: `Connector 已领取任务（第 ${next.attempts} 次租约）`,
+        })
+      }
+    }, true)
+    if (a.connection !== 'online') this.dispatch.pump()
+    return { task: next }
+  }
+  async connectorReport(id: string, authHeader: string | undefined, report: ConnectorReport) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    if (a.connection === 'auth_required' || !(await this.connector.verifyToken(id, authHeader)))
+      throw new Error('Connector 令牌无效')
+    this.connectorSeen.set(id, Date.now())
+    const ingested = await this.db.write(() => {
+      // Validate task ownership BEFORE recording into connector_events (prevents poison logs)
+      const task = this.db.one<Task>('SELECT * FROM tasks WHERE id=? AND accountId=?', report.taskId, id)
+      if (!task) throw new Error('任务不存在')
+      if (a.connection !== 'online') {
+        this.journal.append({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'online',
+          freshness: 'reconciled',
+        })
+      }
+      const events = this.connector.recordReportInTx(id, report)
+      for (const ev of events) this.journal.append(ev)
+      // If task reaches terminal state, resolve any still-pending approval on that task cleanly
+      if (report.status === 'completed' && !report.approval) {
+        this.db.run(
+          "UPDATE approvals SET status='approved' WHERE taskId=? AND accountId=? AND status='pending'",
+          report.taskId,
+          id,
+        )
+        this.db.afterCommit(this.hub.approvals)
+      }
+      const maxSeq =
+        this.db.one<{ m: number }>('SELECT coalesce(max(seq),0) m FROM connector_events WHERE accountId=?', id)
+          ?.m ?? 0
+      this.journal.cursor(id, { conversationId: 'main', position: maxSeq })
+      this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+      return events.length
+    }, true)
+    this.dispatch.pump()
+    return { ok: true, ingested }
+  }
+  recentEvents(limit = 25): DurableEvent[] {
+    const cap = Math.max(1, Math.min(100, limit))
+    return this.db
+      .all<{ payload: string }>('SELECT payload FROM events ORDER BY at DESC,rowid DESC LIMIT ?', cap)
+      .map((r) => JSON.parse(r.payload) as DurableEvent)
+  }
+  private cursor(id: string, conversationId = 'main') {
+    return this.db.one<SyncCursor>(
+      'SELECT conversationId,position FROM sync_cursors WHERE accountId=? AND conversationId=?',
+      id,
+      conversationId,
+    )
+  }
+  async reconcile(id: string, recovering = false) {
+    if (this.closed || this.syncing.has(id)) return
+    this.syncing.add(id)
+    try {
+      const account = this.registry.get(id)
+      if (account.connection === 'auth_required' || (!recovering && account.connection !== 'online'))
+        return
+      const driver = this.registry.drivers[account.driver]
+      if (!driver.capabilities().historyReconciliation) return
+      let convId = 'main'
+      if (account.driver === 'protocol') {
+        const activeSession = this.db.one<{ sessionId: string | null }>(
+          `SELECT p.sessionId FROM protocol_attempts p JOIN tasks t ON t.id=p.taskId
+           WHERE p.accountId=? AND t.execution IN ('dispatching','delivery_uncertain','running','waiting_approval')
+           ORDER BY p.generation DESC, p.rowid DESC LIMIT 1`,
+          id,
+        )?.sessionId
+        if (activeSession) convId = activeSession
+      }
+      const cursor = this.cursor(id, convId)
+      let page
+      try {
+        page = await driver.reconcile(id, cursor)
+      } catch (err) {
+        if (account.driver === 'protocol' && err instanceof BridgeError && err.code === 'AUTH_EXPIRED') {
+          await this.journal.ingest({
+            ...eventBase(id),
+            kind: 'connection',
+            connection: 'auth_required',
+            freshness: 'stale',
+          })
+          return
+        }
+        throw err
+      }
+      if (this.closed) return
+      if (
+        !recovering &&
+        !page.events.length &&
+        Object.keys(page.receipts).length === 0 &&
+        cursor?.conversationId === page.cursor.conversationId &&
+        cursor?.position === page.cursor.position &&
+        account.execution !== 'delivery_uncertain'
+      )
+        return
+      await this.db.write(
+        () => {
+          this.dispatch.reconcile(id, page)
+          for (const event of page.events) {
+            if (event.accountId !== id) throw new Error('错配账号')
+            this.journal.append(event)
+          }
+          this.journal.cursor(id, page.cursor)
+          if (recovering) {
+            this.beats.delete(id)
+            this.journal.append({
+              ...eventBase(id),
+              kind: 'connection',
+              connection: 'online',
+              freshness: 'reconciled',
+            })
+          } else this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+        },
+        recovering ||
+          Object.keys(page.receipts).length > 0 ||
+          page.events.some((e) => e.kind === 'approval' || e.kind === 'execution'),
+      )
+      this.dispatch.pump()
+    } finally {
+      this.syncing.delete(id)
+    }
+  }
+  private retry(id: string, attempt: number, delay: number) {
+    if (this.closed) return
+    const prev = this.retryTimers.get(id)
+    if (prev) {
+      clearTimeout(prev)
+      this.timers.delete(prev)
+    }
+    const timer = setTimeout(
+      async () => {
+        this.timers.delete(timer)
+        this.retryTimers.delete(id)
+        if (this.closed) return
+        try {
+          const account = this.registry.get(id)
+          if (account.connection === 'auth_required') return
+          await this.listen(account)
+          await this.reconcile(id, true)
+        } catch (err) {
+          if (err instanceof Error && err.message === '账号不存在') return
+          if (!this.closed) this.retry(id, attempt + 1, 0)
+        }
+      },
+      delay + backoff(attempt),
+    )
+    this.timers.add(timer)
+    this.retryTimers.set(id, timer)
+  }
+  async reconnect(id: string, stagger: number) {
+    const a = this.registry.get(id)
+    if (a.connection === 'auth_required' || a.driver !== 'mock') return
+    this.subscriptions.get(id)?.abort()
+    await this.mock.disconnect(id)
+    await this.journal.ingest({
+      ...eventBase(id),
+      kind: 'connection',
+      connection: 'reconnecting',
+      freshness: 'stale',
+    })
+    if (!this.closed) this.retry(id, 0, stagger)
+  }
+  tick(time = Date.now()) {
+    const sleep = this.gap.tick(time)
+    const fleet = this.registry.list().filter((a) => a.driver === 'mock' && a.connection === 'online')
+    this.tickCount++
+    for (const [index, a] of fleet.entries()) {
+      if (sleep) void this.reconnect(a.accountId, index * 120)
+      else {
+        this.beats.set(a.accountId, now())
+        if (a.freshness === 'reconciled' && a.capabilities.liveEvents)
+          void this.journal.ingest({
+            ...eventBase(a.accountId),
+            kind: 'connection',
+            connection: 'online',
+            freshness: 'live',
+          })
+        if (this.tickCount % 3 === index % 3)
+          void this.reconcile(a.accountId).catch(() => this.reconnect(a.accountId, 0))
+      }
+    }
+    // Protocol account reconciliation: active tasks poll every tick (5s); idle accounts probe staggered every ~60s
+    const protocolAccounts = this.registry
+      .list()
+      .filter((a) => a.driver === 'protocol' && a.connection === 'online')
+    for (const [index, a] of protocolAccounts.entries()) {
+      const busy = ['running', 'waiting_approval', 'delivery_uncertain'].includes(a.execution)
+      if (sleep || busy || this.tickCount % 12 === index % 12) {
+        void this.reconcile(a.accountId).catch(() => {})
+      }
+    }
+    // Connector timeout watchdog: mark silent connector accounts stale/unavailable
+    for (const a of this.registry.list()) {
+      if (a.driver !== 'connector' || a.connection !== 'online') continue
+      const lastMs =
+        this.connectorSeen.get(a.accountId) ?? (a.syncedAt ? Date.parse(a.syncedAt) : 0)
+      if (lastMs > 0 && time - lastMs > this.connectorTimeoutMs) {
+        void this.journal
+          .ingest({
+            ...eventBase(a.accountId),
+            kind: 'connection',
+            connection: 'unavailable',
+            freshness: 'stale',
+          })
+          .catch(() => {})
+      }
+    }
+    if (!sleep && fleet.length && this.tickCount % 12 === 0)
+      void this.reconnect(fleet[this.tickCount % fleet.length].accountId, 8000).catch(() => {})
+    if (this.tickCount % 6 === 0) this.scheduler.tick(time)
+    this.hub.snapshot()
+  }
+  approvals() {
+    return this.db.all<Approval>('SELECT * FROM approvals ORDER BY createdAt DESC')
+  }
+  async decide(id: string, status: 'approved' | 'rejected') {
+    const item = await this.db.write(() => {
+      const item = this.db.one<Approval>("SELECT * FROM approvals WHERE id=? AND status='pending'", id)
+      if (!item || this.registry.get(item.accountId).driver !== 'mock')
+        throw new Error('只能模拟处理待审批项')
+      item.status = status
+      this.journal.append({
+        ...eventBase(item.accountId),
+        taskId: item.taskId,
+        kind: 'approval',
+        approval: item,
+      })
+      return item
+    }, true)
+    this.mock.resolve(item)
+    return item
+  }
+  async close() {
+    this.closed = true
+    for (const timer of this.timers) clearTimeout(timer)
+    this.subscriptions.forEach((c) => c.abort())
+    await this.dispatch.close()
+    await this.protocol.close()
+    this.mock.close()
+    this.hub.close()
+    this.db.close()
+  }
+}

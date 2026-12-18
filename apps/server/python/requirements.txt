@@ -1,0 +1,2 @@
+# Locked Meta Muse protocol client for local stdio sidecar
+muse-cli==0.3.34

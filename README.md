@@ -1,0 +1,155 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="72" height="72" alt="MUSE Studio" />
+
+# MUSE // Fleet Studio
+
+**本地轻量化 50+ Meta Muse (`muse.ai`) 智能体舰队控制平面 · 黑白机能二次元实时指挥台**
+
+*Lightweight Local Control Plane, 60fps Monochrome ACG Office Canvas, AI Orchestrator, REST Dispatch API & MCP Server for Managing 50+ Meta Muse Agents.*
+
+[![Node.js >= 22.17](https://img.shields.io/badge/Node.js-%E2%89%A522.17-101010?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.8-101010?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Built--in-101010?style=flat-square&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
+[![License: MIT](https://img.shields.io/badge/License-MIT-101010?style=flat-square)](LICENSE)
+
+</div>
+
+---
+
+## 视觉预览 / Preview
+
+### 暗夜黑曜模式 · 实时 2D 办公室总览 (`Obsidian Noir`)
+![MUSE Studio Dark Overview](assets/screenshots/overview-dark.png)
+
+### 极白机能模式 · 千禧年科研所视图 (`Alabaster Mecha`)
+![MUSE Studio Light Overview](assets/screenshots/overview-light.png)
+
+### 舰队档案名册 (`Fleet Operative Roster`)
+![MUSE Studio Fleet Roster](assets/screenshots/fleet-dark.png)
+
+---
+
+## 核心特性
+
+- **极度轻量单进程控制面**：基于 Node.js 22 内置 `node:sqlite`（WAL 模式）与 Fastify + SSE，零常驻浏览器进程；50 账号并发压测 RSS 仅 **~85 MB**，空闲 CPU `< 2%`。
+- **黑白双极 · 机能二次元界面**：一键无缝切换 **暗夜黑曜 (`dark`)** / **极白机能 (`light`)**，全站离线打包 `Oxanium + Space Grotesk + JetBrains Mono + Noto Sans SC` 字体栈，无任何外部 CDN 依赖。
+- **60fps 实时 2D 二次元办公室**：
+  - 确定性生成的 50 只可收藏手办级二次元 Muse（休眠 `Zzz` / 工作 / 忙碌 / 待审批 / 异常 / 离线动态表情与动作）；
+  - 公共区排他占位 + 5 大专属工作区 + 午睡咖啡区 + Sentinel 审批台 + 机房检修角 + 平滑分组推镜聚焦 + 屏幕空间清晰名牌与去重任务气泡。
+- **真实 Meta Muse (`muse.ai`) 原生接入**：
+  - 独立 Python Sidecar（`muse-cli` + `curl_cffi`）按代理出口分桶隔离，支持全局 / 单账号 **直连 / Clash 订阅解析与节点选择 / 静态独享 IP**；
+  - 支持 Chrome / Edge 独立 Profile 扫码登录与手动 Cookie 导入，凭据通过 **Windows DPAPI (`CurrentUser`)** 加密落盘；
+  - 抽屉内建 **实时对话**（Markdown / 图片 / 支持 HTTP `Range` 的视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
+- **多模型 AI 支持与智能编排**：
+  - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
+  - 新建批次内置 **AI 拆解分片**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。
+- **受控外部任务分发接口（REST API + 12 工具 MCP Server）**：
+  - 签发 DPAPI 哈希保护的专属分发密钥，供外部脚本、n8n 或其他 AI 编排器调用 `POST /api/dispatch/submit`（支持 `dryRun` 预演、`[API]` 审计标记与单账号串行防重）；
+  - 内置标准 `stdio` MCP Server（12 工具）与定时巡检/自动日报归档。
+- **安全与合规边界**：
+  - 真实账号与模拟账号严格隔离，严禁跨驱动混发；
+  - 严守 Sentinel 人工审批红线，绝不绕过验证码、登录校验或原生审批控制。
+
+---
+
+## 快速开始
+
+### 环境要求
+- **OS**：Windows 10 / 11（使用 DPAPI 保护本地凭据）
+- **Node.js**：`>= 22.17`（内置 `node:sqlite`，无需 C++ 编译工具链）
+- **pnpm**：`10.x`
+- **Python 3.10+**（可选：仅接入真实 `muse.ai` 账号时需要）
+
+### 1. 安装依赖并启动开发看板
+
+```powershell
+pnpm install --frozen-lockfile
+pnpm dev
+```
+
+访问 **http://127.0.0.1:5173** 即可进入 Muse Studio。
+
+### 2. 初始化真实 `muse.ai` Python Sidecar（可选）
+
+```powershell
+pnpm setup:python
+```
+
+脚本会在 `apps/server/python/.venv` 创建隔离虚拟环境并安装 `muse-cli` 与 `curl_cffi`，不会污染全局 Python。完成后即可在前端「新增账号 → 真实账号」中通过浏览器登录或导入 Cookie 接入真实 Muse。
+
+### 3. 单进程生产运行 & 开机自启
+
+```powershell
+pnpm build
+pnpm start
+# 或注册当前用户 Windows 开机自启（无需管理员权限）
+pnpm startup:install
+```
+
+生产界面与 API 统一监听 **`http://127.0.0.1:4317`**（仅回环地址）。
+
+---
+
+## 外部任务分发接口（REST & MCP）
+
+在右上角 **设置 → 任务分发接口** 中签发 `md_...` 分发密钥后，外部系统即可程序化调用：
+
+```bash
+# 1. 预演分片派单（dryRun: true 仅返回解析后的目标计划，不实际下发）
+curl -X POST http://127.0.0.1:4317/api/dispatch/submit \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <YOUR_DISPATCH_API_KEY>" \
+  -d '{
+    "instruction": "调研 {{item}} 的最新动态并输出要点",
+    "strategy": "shard",
+    "items": ["OpenAI", "Anthropic", "Google DeepMind"],
+    "dryRun": true
+  }'
+```
+
+更多接口明细、AI 模型配置、Custom Connector 与 12 个 MCP 工具说明请参阅：
+- 本地运行与运维指南：[docs/LOCAL.md](docs/LOCAL.md)
+- 系统架构与三态领域模型：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
+---
+
+## 工程验证命令
+
+```powershell
+pnpm verify      # 一键运行 typecheck + build + 单元测试 + 50 账号压测
+pnpm test:ui     # Fastify & Vite 双模式 Playwright 全流程冒烟（含黑白主题切换与移动端零溢出）
+```
+
+---
+
+## 项目结构
+
+```text
+muse/
+├── apps/
+│   ├── server/           # Fastify 控制面、SQLite WAL、调度器、AI/MCP、Python Sidecar
+│   └── web/              # React 19 + Vite + Tailwind v4 黑白机能二次元实时看板
+├── packages/
+│   └── shared/           # 前后端与 MCP 共享的 Zod Schema 与领域契约
+├── scripts/              # Python 环境初始化、一键启动与 Windows 开机自启脚本
+├── docs/                 # 架构设计文档与本地运维手册
+└── assets/               # 品牌图标与项目截图
+```
+
+---
+
+## 升级迭代路线图 (Roadmap)
+
+- **`v0.1.0`（当前开源版）**：单进程控制面、真实 `muse.ai` Sidecar + 代理分桶、黑白双主题机能二次元前端、AI 多模型与分片拆解、受控分发 API + 12 工具 MCP Server。
+- **`v0.2.0`（跨平台与账号池增强）**：macOS / Linux 密钥链凭据适配（Keychain / Secret Service）、多代理订阅自动测速与故障转移、批次定时重复调度（Cron）。
+- **`v0.3.0`（多智能体协作编排）**：DAG 多阶段任务流水线（上游 Muse 产出自动作为下游输入）、Webhook 回调通知（飞书 / 钉钉 / Discord / Telegram）、产物全文检索与版本对比。
+- **`v1.0.0`（桌面端与生态）**：Tauri / Electron 轻量化托盘桌面安装包、插件化 Driver SDK、社区分享任务模板市场。
+
+---
+
+## 安全与开源协议
+
+- 请勿将 `data/` 目录、`.env` 或任何账号 Cookie / API Key 提交至 Git 仓库（已在 `.gitignore` 中默认拦截）。
+- 安全问题报告请参阅 [SECURITY.md](SECURITY.md)；参与贡献请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- 本项目基于 [MIT License](LICENSE) 开源。

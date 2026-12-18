@@ -1,0 +1,41 @@
+{
+  "name": "muse-fleet-manager",
+  "version": "0.1.0",
+  "description": "Local lightweight control plane, 60fps monochrome ACG office dashboard, AI orchestrator & MCP server for managing 50+ Meta Muse (muse.ai) personal AI agents.",
+  "homepage": "https://github.com/hekaixin66-sketch/muse-studio",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hekaixin66-sketch/muse-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hekaixin66-sketch/muse-studio/issues"
+  },
+  "license": "MIT",
+  "private": true,
+  "packageManager": "pnpm@10.28.2",
+  "engines": {
+    "node": ">=22.17"
+  },
+  "scripts": {
+    "dev": "pnpm --parallel --filter @muse/server --filter @muse/web dev",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm --filter @muse/server test",
+    "test:ui": "node apps/web/smoke.mjs && node apps/web/smoke.mjs --vite",
+    "pilot": "tsx --conditions=development apps/server/src/pilot/cli.ts",
+    "stress": "tsx --conditions=development apps/server/src/pilot/cli.ts stress 50",
+    "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm stress",
+    "mcp": "tsx --conditions=development apps/server/src/agent/mcp.ts",
+    "start": "node apps/server/dist/index.js",
+    "setup:python": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-muse-python.ps1",
+    "startup:install": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-startup.ps1",
+    "startup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-startup.ps1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.30",
+    "playwright-core": "^1.66.0",
+    "prettier": "^3.5.3",
+    "tsx": "^4.20.3",
+    "typescript": "~5.8.3"
+  }
+}

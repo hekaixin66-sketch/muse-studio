@@ -1,0 +1,381 @@
+import { createContext, useContext, useEffect, type ReactNode } from 'react'
+import { useMutation, useQuery, QueryClient } from '@tanstack/react-query'
+import type { Account, DurableEvent, ExecutionState, Progress, Settings, TaskResult } from '@muse/shared'
+import { UiIcon } from './icons'
+import { MuseAvatar, getMuseMood, moodMeta, type MuseMood } from './MuseAvatar'
+
+export { UiIcon, MuseAvatar, getMuseMood, moodMeta }
+export type { MuseMood }
+
+export const UNGROUPED = '__ungrouped__'
+
+export const client = new QueryClient({
+  defaultOptions: {
+    queries: { retry: 1, staleTime: 10000 },
+    mutations: {
+      onError: (err) => window.dispatchEvent(new CustomEvent('problem', { detail: err.message })),
+    },
+  },
+})
+
+export async function api<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
+  const res = await fetch(
+    '/api/' + path,
+    body === undefined
+      ? {}
+      : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
+  )
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? '无法连接本机服务')
+  return res.json()
+}
+
+export function useData<T>(path: string, enabled = true) {
+  return useQuery<T>({ queryKey: [path], queryFn: () => api<T>(path), enabled })
+}
+
+export const execution: Record<ExecutionState, string> = {
+  running: '工作中',
+  waiting_approval: '待审批',
+  idle: '休眠',
+  queued: '排队中',
+  dispatching: '派发中',
+  completed: '已完成',
+  failed: '失败',
+  delivery_uncertain: '待核查',
+}
+
+export const connection = {
+  online: '在线',
+  reconnecting: '重连中',
+  auth_required: '需登录',
+  unavailable: '不可用',
+}
+
+export const freshness = { live: '实时', reconciled: '已同步', stale: '已过时', unknown: '未知' }
+
+export const active = (a: Account) => ['running', 'dispatching', 'queued'].includes(a.execution)
+export const isIdle = (a: Account) =>
+  a.connection === 'online' && ['idle', 'completed'].includes(a.execution)
+export const isError = (a: Account) => ['delivery_uncertain', 'failed'].includes(a.execution)
+export const isOffline = (a: Account) => a.connection !== 'online'
+export const isIssue = (a: Account) => isError(a) || isOffline(a)
+
+export function primaryGroup(a: Account): string {
+  return a.tags[0] || UNGROUPED
+}
+
+export function groupLabel(g: string): string {
+  return g === UNGROUPED ? '未分组' : g
+}
+
+export type FleetPreset = 'all' | 'active' | 'approval' | 'idle' | 'offline' | 'error' | 'issues'
+
+export const presetMeta: Record<
+  FleetPreset,
+  { name: string; icon: string; color: string; filter: (a: Account) => boolean }
+> = {
+  all: { name: '全部节点', icon: 'lucide:layers', color: 'var(--ink)', filter: () => true },
+  active: { name: '执行中', icon: 'lucide:activity', color: 'var(--info)', filter: active },
+  approval: {
+    name: '待审批',
+    icon: 'lucide:shield-alert',
+    color: 'var(--warn)',
+    filter: (a) => a.execution === 'waiting_approval',
+  },
+  idle: { name: '休眠空闲', icon: 'lucide:moon', color: 'var(--idle)', filter: isIdle },
+  offline: { name: '离线', icon: 'lucide:wifi-off', color: 'var(--offline)', filter: isOffline },
+  error: { name: '异常核查', icon: 'lucide:alert-octagon', color: 'var(--danger)', filter: isError },
+  issues: { name: '异常与离线', icon: 'lucide:alert-triangle', color: 'var(--danger)', filter: isIssue },
+}
+
+export type Stream = { taskId: string; text: string }
+
+export type BatchDraft = {
+  tag?: string
+  accountIds?: string[]
+  instruction?: string
+  strategy?: 'broadcast' | 'shard' | 'least_busy'
+  items?: string[]
+  limit?: number
+}
+
+export type FleetFilter = {
+  preset?: FleetPreset
+  group?: string
+  mood?: MuseMood | ''
+}
+
+export const Context = createContext<{
+  accounts: Account[]
+  settings?: Settings
+  streams: Record<string, Stream>
+  now: number
+  live: boolean
+  lastSyncedAt: number | null
+  theme: 'dark' | 'light'
+  toggleTheme: () => void
+  openAccount: (id: string, date?: string) => void
+  openTask: (id: string) => void
+  openBatch: (id: string) => void
+  openBatches: () => void
+  openFleet: (opts?: FleetFilter) => void
+  openApprovals: () => void
+  openToday: () => void
+  openOverview: () => void
+  openNewBatch: (draft?: BatchDraft) => void
+  openNewAccount: () => void
+  openCommand: () => void
+  notify: (s: string) => void
+}>(null!)
+
+export const useFleet = () => useContext(Context)
+
+export function clock(at: string, zone?: string, full = false) {
+  return new Date(at).toLocaleString('zh-CN', {
+    timeZone: zone ?? 'Asia/Shanghai',
+    hour12: false,
+    ...(full ? { month: '2-digit', day: '2-digit' } : {}),
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  })
+}
+
+export function duration(s: number) {
+  const n = Math.max(0, Math.floor(s))
+  return n >= 3600
+    ? Math.floor(n / 3600) + 'h ' + Math.floor((n % 3600) / 60) + 'm'
+    : n >= 60
+      ? Math.floor(n / 60) + 'm ' + (n % 60) + 's'
+      : n + 's'
+}
+
+export function elapsed(a: Account, time: number) {
+  return a.startedAt && (['waiting_approval', 'delivery_uncertain'].includes(a.execution) || active(a))
+    ? duration((time - Date.parse(a.startedAt)) / 1000)
+    : '—'
+}
+
+export function observed(a: Account, time: number) {
+  if (a.freshness === 'stale') return '已过时'
+  const at = a.capabilities.liveEvents ? a.observedAt : a.syncedAt
+  if (!at || a.freshness === 'unknown') return a.capabilities.liveEvents ? '未观测' : '尚未同步'
+  return (
+    duration((time - Date.parse(at)) / 1000) +
+    ' 前' +
+    (a.freshness === 'reconciled' || !a.capabilities.liveEvents ? '同步' : '')
+  )
+}
+
+export function eventLabel(e: DurableEvent) {
+  switch (e.kind) {
+    case 'step':
+      return e.step
+    case 'execution':
+      return e.step + (e.result ? ' · ' + e.result : '')
+    case 'connection':
+      return connection[e.connection] + ' · ' + freshness[e.freshness]
+    case 'artifact':
+      return '产物已送达 · ' + e.artifact.name
+    case 'approval':
+      return (
+        { pending: '发起审批', approved: '审批通过', rejected: '审批拒绝' }[e.approval.status] +
+        ' · ' +
+        e.approval.action
+      )
+  }
+}
+
+export function Badge({ state }: { state: ExecutionState }) {
+  return <span className={'badge ' + state}>{execution[state]}</span>
+}
+
+export function MoodBadge({ account, now }: { account: Account; now: number }) {
+  const mood = getMuseMood(account, now)
+  const meta = moodMeta[mood]
+  return (
+    <span
+      className="mood-pill"
+      style={{ color: meta.color, background: meta.bg, borderColor: meta.border }}
+    >
+      <span className="pill-dot" style={{ background: meta.color }} />
+      {meta.label}
+    </span>
+  )
+}
+
+export function Meter({ p, compact = false }: { p: Progress; compact?: boolean }) {
+  return (
+    <div className="meter">
+      <div className="flex justify-between items-center text-xs gap-2">
+        <span className="text-[var(--ink-secondary)] truncate">
+          {p.completed} / {p.total}
+          {!compact && p.running > 0 ? ` · 执行 ${p.running}` : ''}
+          {!compact && p.waiting > 0 ? ` · 待批 ${p.waiting}` : ''}
+          {!compact && p.failed + p.uncertain > 0 ? ` · 异常 ${p.failed + p.uncertain}` : ''}
+        </span>
+        <b className="text-[var(--ink)]">{p.percent}%</b>
+      </div>
+      <div className="track">
+        <div style={{ width: p.percent + '%' }} />
+      </div>
+    </div>
+  )
+}
+
+export function Overlay({
+  title,
+  subtitle,
+  close,
+  children,
+  drawer = false,
+  wide = false,
+}: {
+  title: string
+  subtitle?: string
+  close: () => void
+  children: ReactNode
+  drawer?: boolean
+  wide?: boolean
+}) {
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') close()
+    }
+    window.addEventListener('keydown', esc)
+    return () => window.removeEventListener('keydown', esc)
+  }, [close])
+  return (
+    <div
+      className={'overlay ' + (drawer ? 'drawer ' : '') + (wide ? 'wide ' : '')}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) close()
+      }}
+    >
+      <section role="dialog" aria-label={title} aria-modal="true">
+        <div className="overlay-head">
+          <div className="min-w-0">
+            <h2 className="truncate">{title}</h2>
+            {subtitle && <small className="block truncate">{subtitle}</small>}
+          </div>
+          <button className="icon" aria-label="关闭" onClick={close}>
+            <UiIcon icon="lucide:x" size={16} />
+          </button>
+        </div>
+        <div className="overlay-body">{children}</div>
+      </section>
+    </div>
+  )
+}
+
+export function Evidence({ ids }: { ids: string[] }) {
+  const { openTask } = useFleet()
+  if (!ids.length) return null
+  return (
+    <div className="flex flex-wrap gap-2 mt-2.5">
+      {ids.map((id, i) => (
+        <button className="chip-link" key={id} onClick={() => openTask(id)}>
+          <UiIcon icon="lucide:file-check-2" size={12} />
+          证据 #{i + 1}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+export function TaskDetail({ taskId, close }: { taskId: string; close: () => void }) {
+  const { data: t, isLoading } = useData<TaskResult>('tasks/' + taskId)
+  const { accounts, now, openAccount, notify } = useFleet()
+  const acc = t ? accounts.find((a) => a.accountId === t.accountId) : undefined
+  const confirmAbsent = useMutation({
+    mutationFn: () => api('tasks/' + taskId + '/confirm-absent', {}),
+    onSuccess: () => {
+      void client.invalidateQueries({ queryKey: ['tasks/' + taskId] })
+      void client.invalidateQueries({ queryKey: ['batches'] })
+      void client.invalidateQueries({ queryKey: ['accounts'] })
+      notify('已人工确认未送达，任务已重新排队')
+    },
+  })
+  return (
+    <Overlay title="任务证据" subtitle={t ? `ID · ${t.id}` : undefined} close={close}>
+      {isLoading ? (
+        <div className="well">正在加载任务详情…</div>
+      ) : t ? (
+        <div className="space-y-3.5">
+          <div className="flex gap-3 items-center justify-between border border-[var(--hairline)] rounded-lg p-3 bg-[var(--surface-sunken)]">
+            <div className="flex items-center gap-2.5 min-w-0">
+              {acc && <MuseAvatar account={acc} now={now} size={36} />}
+              <div className="min-w-0">
+                {acc ? (
+                  <button
+                    className="link text-left font-semibold text-[var(--ink)]"
+                    onClick={() => {
+                      close()
+                      openAccount(acc.accountId)
+                    }}
+                  >
+                    {acc.name}
+                  </button>
+                ) : (
+                  <strong>{t.accountId}</strong>
+                )}
+                <small className="block">{acc?.tags.join(' · ') || '未分组'}</small>
+              </div>
+            </div>
+            <Badge state={t.execution} />
+          </div>
+          {t.execution === 'delivery_uncertain' && (
+            <div
+              className="well space-y-2"
+              style={{ borderColor: 'var(--danger-border)', background: 'var(--danger-bg)' }}
+            >
+              <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--danger)' }}>
+                <UiIcon icon="lucide:alert-octagon" size={14} />
+                投递结果未确认（为防止重复执行已暂停自动重试）
+              </div>
+              <small className="block">
+                请先在目标 Muse 会话中核查是否收到该指令。仅在确认远端确实未收到时，点击下方按钮沿用原幂等键重新排队。
+              </small>
+              <button
+                className="tiny-btn"
+                style={{ color: 'var(--danger)', borderColor: 'var(--danger-border)', background: 'var(--danger-bg)' }}
+                disabled={confirmAbsent.isPending}
+                onClick={() => confirmAbsent.mutate()}
+              >
+                <UiIcon icon="lucide:rotate-ccw" size={12} />
+                {confirmAbsent.isPending ? '处理中…' : '人工确认未送达并重新排队'}
+              </button>
+            </div>
+          )}
+          <div>
+            <small className="block mb-1">任务指令</small>
+            <div className="well font-medium text-[var(--ink)]">{t.instruction}</div>
+          </div>
+          <div>
+            <small className="block mb-1">执行输出</small>
+            <div className="well whitespace-pre-wrap">{t.result || '尚无结果'}</div>
+          </div>
+          {t.artifacts.length > 0 && (
+            <div>
+              <small className="block mb-1">产出文件 ({t.artifacts.length})</small>
+              <div className="space-y-2">
+                {t.artifacts.map((a) => (
+                  <div className="well" key={a.id}>
+                    <div className="flex items-center gap-1.5 font-medium text-[var(--ink)]">
+                      <UiIcon icon="lucide:paperclip" size={13} />
+                      {a.name}
+                    </div>
+                    <small className="block break-all mt-0.5">{a.path}</small>
+                    <small className="block break-all font-mono text-[11px]">SHA-256 · {a.checksum}</small>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      ) : (
+        <div className="well">未找到对应任务。</div>
+      )}
+    </Overlay>
+  )
+}

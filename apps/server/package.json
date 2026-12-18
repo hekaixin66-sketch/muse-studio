@@ -1,0 +1,20 @@
+{
+  "name": "@muse/server",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch --conditions=development src/index.ts",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.tests.json",
+    "test": "tsx --conditions=development --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@fastify/static": "^8.2.0",
+    "@modelcontextprotocol/sdk": "^1.20.0",
+    "@muse/shared": "workspace:*",
+    "fastify": "^5.5.0",
+    "playwright-core": "^1.66.0",
+    "zod": "^3.25.76",
+    "zod-to-json-schema": "^3.25.2"
+  }
+}

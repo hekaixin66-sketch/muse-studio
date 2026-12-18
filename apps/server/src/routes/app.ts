@@ -1,0 +1,384 @@
+import Fastify from 'fastify'
+import staticPlugin from '@fastify/static'
+import { existsSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { z } from 'zod'
+import {
+  AccountProxyUpdate,
+  ChatRequest,
+  ClashSubscriptionParseRequest,
+  ConfirmBatch,
+  ConnectorReport,
+  CreateAccount,
+  CreateSchedule,
+  day,
+  Decision,
+  DispatchSubmitRequest,
+  ImportMuseCookie,
+  LlmModelsRequest,
+  LlmTestRequest,
+  PlanBatchRequest,
+  PreviewRequest,
+  ProtocolCancelChat,
+  ProtocolSendChat,
+  ProxyTestRequest,
+  StartBrowserLogin,
+  Tags,
+  UpdateProxySettings,
+  UpdateSchedule,
+  UpdateSettings,
+} from '@muse/shared'
+import { Fleet, type Options } from '../core/fleet.js'
+import { Master } from '../agent/master.js'
+import { BridgeError } from '../drivers/muse/bridge.js'
+import { parseClashSubscription } from '../drivers/muse/proxy.js'
+
+const key = z.object({ id: z.string().min(1).max(128) })
+const query = z.object({ date: day.optional() })
+const notFoundErrors = new Set(['账号不存在', '批次不存在', '任务不存在', '定时任务不存在'])
+const safeErrors = new Set([
+  '账号不存在',
+  '批次不存在',
+  '任务不存在',
+  '启用前请填写 API Key',
+  '没有可用的空闲模拟账号',
+  '没有可用的在线空闲 Connector 账号',
+  '没有可用的在线空闲直连 Muse 账号',
+  '目标账号状态已变化，请重新预览',
+  '只能模拟处理待审批项',
+  '暂无批次',
+  '未知工具',
+  'DPAPI 操作失败',
+  '需要 Windows DPAPI',
+  '模型请求失败',
+  '模型返回空内容',
+  '定时任务不存在',
+  '执行中的账号不能删除',
+  '账号存在进行中、待审批或待核查任务，无法删除',
+  '仅 Connector 驱动支持此操作',
+  '仅 Protocol 驱动支持此操作',
+  '请先签发新的 Connector 令牌并完成客户端握手',
+  '分片模式至少需要 1 个分片项',
+  'Connector 令牌无效',
+  '适配器未验证，需先完成授权试点',
+  '不能在同一批次混合派发模拟账号与真实账号',
+  '不能在同一批次混合派发不同接入驱动的真实账号',
+  '存在模拟与真实两类账号，请明确选择派发范围',
+  '真实账号派发需要有效的人工确认令牌',
+  '该任务不处于待核查状态',
+  '必须由用户确认',
+  'Cookie 内容不能为空',
+  'Cookie 内容超出 32 KiB 限制',
+  'JSON 格式 Cookie 解析失败',
+  'Cookie 字段名或值为空',
+  'Cookie 字段名包含非法字符',
+  'Cookie 值包含非法控制字符',
+  'Cookie 包含非法换行或控制字符',
+  'Cookie Header 不能包含换行或控制字符',
+  'Cookie Header 格式无效',
+  '检测到多个冲突的 hatch_sess Cookie，请检查导入内容',
+  '未找到有效的 hatch_sess 登录 Cookie（仅支持 muse.ai 域）',
+  '代理地址不能为空',
+  '代理地址包含非法字符',
+  '代理地址格式无效，请使用 http:// 或 socks5://',
+  '代理协议仅支持 http / https / socks5 / socks5h',
+  '代理地址缺少主机名',
+  'Clash 控制 API 仅支持 http/https',
+  'Clash 订阅地址仅支持 http/https',
+  '启用静态 IP 代理前请填写有效的静态代理地址',
+  '启用 Clash 模式前请填写本机 Clash 代理端口地址',
+  '尚未配置 Clash 本地代理端口地址',
+  '尚未配置静态 IP 代理地址',
+  '该账号正在后台续期中，请稍后再试',
+  '该账号尚未通过独立浏览器登录，请先执行一次一键浏览器登录或手动导入 Cookie',
+  '静默续期未获取到有效登录态（可能遇到验证码或已登出），请使用一键浏览器手动重登',
+  '该投递尝试已触发发送，禁止自动重发，请等待对账或人工核查',
+  '该账号需要重新登录后才能发送消息',
+  '非法的媒体文件路径',
+  '非法的浏览器预览参数',
+  '分发 API Key 无效或未启用',
+  'Base URL 仅允许 https 或本机回环 http 地址',
+  '模型返回的任务拆解格式无效，请重试',
+])
+export async function createApp(options: Options & { serveWeb?: boolean }) {
+  const app = Fastify({ logger: false, bodyLimit: 65536 })
+  const fleet = new Fleet(options)
+  try {
+    await fleet.start()
+  } catch (e) {
+    await fleet.close()
+    throw e
+  }
+  const master = new Master(fleet)
+  const clients = new Set<() => void>()
+  app.addHook('preClose', async () => {
+    for (const end of clients) end()
+  })
+  app.addHook('onClose', async () => fleet.close())
+  app.setErrorHandler((error, req, reply) => {
+    const message = error instanceof Error ? error.message : ''
+    const statusCode = (error as { statusCode?: number }).statusCode
+    const code = (error as { code?: string }).code
+    if (message === 'Connector 令牌无效' || message === '分发 API Key 无效或未启用') {
+      return reply.code(401).send({ error: message })
+    }
+    if (notFoundErrors.has(message)) {
+      return reply.code(404).send({ error: message })
+    }
+    if (statusCode === 413 || code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
+      return reply.code(413).send({ error: '请求体超出大小限制' })
+    }
+    if (error instanceof BridgeError) {
+      const httpCode = error.code === 'AUTH_EXPIRED' ? 401 : error.code === 'RATE_LIMITED' ? 429 : 400
+      return reply.code(httpCode).send({ error: error.message, code: error.code })
+    }
+    const validation = error instanceof z.ZodError
+    const known =
+      safeErrors.has(message) ||
+      message.startsWith('模型请求失败') ||
+      message.startsWith('拉取 Clash 订阅失败') ||
+      message.startsWith('同时最多打开')
+    const client = validation || known || !!statusCode
+    reply
+      .code(client ? 400 : 500)
+      .send({ error: known ? message : client ? '请求参数无效' : '操作失败，请检查服务或模型设置' })
+  })
+  app.addHook('onRequest', async (req, reply) => {
+    const { host, origin } = req.headers
+    if (
+      !host ||
+      !/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/.test(host) ||
+      (origin && origin !== 'http://' + host && origin !== 'https://' + host)
+    ) {
+      return reply.code(403).send({ error: '仅允许本机同源请求' })
+    }
+    if (req.url.startsWith('/api/')) {
+      reply.header('Cache-Control', 'no-store')
+      const allowEmptyPost = /^\/api\/connector\/[^/]+\/pull-task(?:\?|$)/.test(req.url)
+      const hasBody =
+        (req.headers['content-length'] && req.headers['content-length'] !== '0') ||
+        Boolean(req.headers['transfer-encoding'])
+      if (
+        ['POST', 'PUT', 'PATCH'].includes(req.method) &&
+        !(allowEmptyPost && !hasBody) &&
+        !req.headers['content-type']?.startsWith('application/json')
+      )
+        return reply.code(415).send({ error: '请使用 JSON' })
+    }
+  })
+  app.get('/api/events', (req, reply) => {
+    reply.hijack()
+    const res = reply.raw
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    const end = () => res.end()
+    clients.add(end)
+    const unsubscribe = fleet.hub.subscribe((event) => {
+      if (res.writableLength > 1024 * 1024) return end()
+      res.write('data: ' + JSON.stringify(event) + '\n\n')
+    })
+    res.once('close', () => {
+      clients.delete(end)
+      unsubscribe()
+    })
+  })
+  app.get('/api/accounts', async () => fleet.accounts())
+  app.post('/api/accounts', (req) => fleet.create(CreateAccount.parse(req.body)))
+  app.post('/api/accounts/clear-mock', () => fleet.clearMockAccounts())
+  app.patch('/api/accounts/:id', (req) => fleet.tag(key.parse(req.params).id, Tags.parse(req.body).tags))
+  app.delete('/api/accounts/:id', (req) => fleet.removeAccount(key.parse(req.params).id))
+  app.post('/api/accounts/:id/reauth', (req) => fleet.reauth(key.parse(req.params).id))
+  app.post('/api/accounts/:id/restore-auth', (req) => fleet.restoreAuth(key.parse(req.params).id))
+  app.post('/api/accounts/:id/reconcile', async (req) => {
+    const id = key.parse(req.params).id
+    await fleet.reconcile(id)
+    return fleet.registry.get(id)
+  })
+  app.post('/api/accounts/:id/connector-token', (req) =>
+    fleet.issueConnectorToken(key.parse(req.params).id),
+  )
+  app.get('/api/accounts/:id/protocol', (req) => fleet.protocolInfo(key.parse(req.params).id))
+  app.post('/api/accounts/:id/protocol/cookie', { bodyLimit: 128 * 1024 }, (req) =>
+    fleet.importMuseCookie(key.parse(req.params).id, ImportMuseCookie.parse(req.body)),
+  )
+  app.put('/api/accounts/:id/protocol/proxy', (req) =>
+    fleet.updateAccountProxy(key.parse(req.params).id, AccountProxyUpdate.parse(req.body)),
+  )
+  app.post('/api/accounts/:id/protocol/login/start', (req) =>
+    fleet.startBrowserLogin(key.parse(req.params).id, StartBrowserLogin.parse(req.body ?? {}).browser),
+  )
+  app.post('/api/accounts/:id/protocol/login/cancel', (req) =>
+    fleet.cancelBrowserLogin(key.parse(req.params).id),
+  )
+  app.post('/api/accounts/:id/protocol/refresh', (req) =>
+    fleet.refreshProtocolAuth(key.parse(req.params).id),
+  )
+  app.get('/api/accounts/:id/protocol/sessions', (req) =>
+    fleet.protocolSessions(key.parse(req.params).id),
+  )
+  app.get('/api/accounts/:id/protocol/chat', (req) => {
+    const q = req.query as { sessionId?: string; limit?: string }
+    const limit = Number(q?.limit ?? 40)
+    return fleet.protocolChatHistory(
+      key.parse(req.params).id,
+      q?.sessionId?.trim() || undefined,
+      Number.isFinite(limit) ? limit : 40,
+    )
+  })
+  app.post('/api/accounts/:id/protocol/chat/send', (req) => {
+    const body = ProtocolSendChat.parse(req.body)
+    return fleet.protocolSendChat(key.parse(req.params).id, body.text, body.sessionId)
+  })
+  app.post('/api/accounts/:id/protocol/chat/cancel', (req) => {
+    const body = ProtocolCancelChat.parse(req.body ?? {})
+    return fleet.protocolCancelChat(key.parse(req.params).id, body.sessionId)
+  })
+  app.get('/api/accounts/:id/protocol/media', async (req, reply) => {
+    const id = key.parse(req.params).id
+    const q = req.query as { path?: string; mime?: string; download?: string }
+    const refPath = String(q?.path ?? '').trim()
+    const { buffer, mime } = await fleet.protocolMedia(id, refPath, q?.mime)
+    const total = buffer.byteLength
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Content-Security-Policy', 'sandbox')
+    reply.header('Accept-Ranges', 'bytes')
+    if (q?.download === '1') {
+      const filename = refPath.split('/').pop()?.replace(/[^\w.\-\u4e00-\u9fa5]/g, '_') || 'artifact'
+      reply.header('Content-Disposition', `attachment; filename="${filename}"`)
+    }
+    const range = req.headers.range
+    if (range && range.startsWith('bytes=')) {
+      const [rawStart, rawEnd] = range.slice(6).split('-')
+      const start = Math.max(0, Number.parseInt(rawStart, 10) || 0)
+      const end = Math.min(total - 1, rawEnd ? Number.parseInt(rawEnd, 10) : total - 1)
+      if (start <= end && start < total) {
+        const chunk = buffer.subarray(start, end + 1)
+        reply.code(206)
+        reply.header('Content-Range', `bytes ${start}-${end}/${total}`)
+        reply.header('Content-Length', chunk.byteLength)
+        reply.type(mime)
+        return reply.send(chunk)
+      }
+    }
+    reply.header('Content-Length', total)
+    reply.type(mime)
+    return reply.send(buffer)
+  })
+  app.get('/api/accounts/:id/protocol/browser', async (req) => ({
+    tasks: await fleet.protocolBrowserTasks(key.parse(req.params).id),
+  }))
+  app.get('/api/accounts/:id/protocol/browser/preview', async (req, reply) => {
+    const id = key.parse(req.params).id
+    const q = req.query as { taskId?: string; sha?: string }
+    const { buffer, mime } = await fleet.protocolBrowserPreview(
+      id,
+      String(q?.taskId ?? ''),
+      String(q?.sha ?? ''),
+    )
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Cache-Control', 'private, max-age=300')
+    reply.type(mime)
+    return reply.send(buffer)
+  })
+  app.post('/api/connector/:id/pull-task', (req) =>
+    fleet.connectorPull(key.parse(req.params).id, req.headers.authorization),
+  )
+  app.post('/api/connector/:id/report', { bodyLimit: 512 * 1024 }, (req) =>
+    fleet.connectorReport(
+      key.parse(req.params).id,
+      req.headers.authorization,
+      ConnectorReport.parse(req.body),
+    ),
+  )
+  app.get('/api/accounts/:id/events', async (req) =>
+    fleet.activity.timeline(key.parse(req.params).id, query.parse(req.query).date),
+  )
+  app.get('/api/events/recent', async (req) => {
+    const limit = Number((req.query as { limit?: string })?.limit ?? 25)
+    return fleet.recentEvents(Number.isFinite(limit) ? limit : 25)
+  })
+  app.get('/api/schedules', async () => fleet.scheduler.list())
+  app.post('/api/schedules', (req) => fleet.scheduler.create(CreateSchedule.parse(req.body)))
+  app.patch('/api/schedules/:id', (req) =>
+    fleet.scheduler.update(key.parse(req.params).id, UpdateSchedule.parse(req.body)),
+  )
+  app.delete('/api/schedules/:id', (req) => fleet.scheduler.remove(key.parse(req.params).id))
+  app.post('/api/schedules/:id/run', (req) => fleet.scheduler.runNow(key.parse(req.params).id))
+  app.get('/api/batches', async () => fleet.dispatch.list().filter((b) => b.status === 'dispatched'))
+  app.post('/api/batches/plan', (req) => {
+    const body = PlanBatchRequest.parse(req.body)
+    return master.reports.llm.planBatch(body.goal, body.maxShards)
+  })
+  app.post('/api/batches/preview', { bodyLimit: 512 * 1024 }, (req) =>
+    fleet.dispatch.previewBatch(PreviewRequest.parse(req.body)),
+  )
+  app.post('/api/batches/dispatch', (req) => {
+    const body = ConfirmBatch.parse(req.body)
+    return fleet.dispatch.dispatchBatch(body.batchId, body.confirmToken)
+  })
+  app.post('/api/dispatch/submit', { bodyLimit: 512 * 1024 }, (req) => {
+    const xKey = req.headers['x-muse-api-key']
+    return fleet.submitExternalDispatch(
+      req.headers.authorization,
+      Array.isArray(xKey) ? xKey[0] : xKey,
+      DispatchSubmitRequest.parse(req.body),
+    )
+  })
+  app.get('/api/batches/:id', async (req) => master.reports.status(key.parse(req.params).id))
+  app.post('/api/batches/:id/summary', (req) => master.reports.summarize(key.parse(req.params).id))
+  app.post('/api/batches/:id/followup', (req) =>
+    master.reports.suggestFollowUp(key.parse(req.params).id),
+  )
+  app.get('/api/tasks/:id', async (req) => master.reports.task(key.parse(req.params).id))
+  app.post('/api/tasks/:id/confirm-absent', (req) =>
+    fleet.dispatch.confirmAbsent(key.parse(req.params).id),
+  )
+  app.get('/api/activity', async (req) => fleet.activity.read(query.parse(req.query).date))
+  app.post('/api/activity/rebuild', (req) => fleet.activity.rebuild(query.parse(req.body).date))
+  app.get('/api/approvals', async () => fleet.approvals())
+  app.post('/api/mock/approvals/:id', (req) =>
+    fleet.decide(key.parse(req.params).id, Decision.parse(req.body).decision),
+  )
+  app.get('/api/settings', async () => fleet.prefs.value)
+  app.put('/api/settings', async (req) => {
+    const value = await fleet.prefs.save(UpdateSettings.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'settings' })
+    return value
+  })
+  app.post('/api/settings/llm/test', (req) =>
+    master.reports.llm.testConnection(LlmTestRequest.parse(req.body ?? {})),
+  )
+  app.post('/api/settings/llm/models', (req) =>
+    master.reports.llm.listModels(LlmModelsRequest.parse(req.body ?? {})),
+  )
+  app.get('/api/settings/dispatch-api', () => fleet.dispatchApiStatus())
+  app.post('/api/settings/dispatch-api/token', () => fleet.issueDispatchApiKey())
+  app.delete('/api/settings/dispatch-api/token', () => fleet.revokeDispatchApiKey())
+  app.get('/api/settings/proxy', async () => fleet.proxyPrefs.value)
+  app.put('/api/settings/proxy', async (req) => {
+    const value = await fleet.proxyPrefs.save(UpdateProxySettings.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'settings' })
+    return value
+  })
+  app.post('/api/settings/proxy/test', (req) =>
+    fleet.protocol.testProxy(ProxyTestRequest.parse(req.body ?? {})),
+  )
+  app.post('/api/settings/proxy/clash/parse', async (req) => {
+    const body = ClashSubscriptionParseRequest.parse(req.body ?? {})
+    const subUrl = body.subscriptionUrl ?? (await fleet.proxyPrefs.getClashSubscriptionUrl())
+    const secret = await fleet.proxyPrefs.getClashSecret()
+    return parseClashSubscription(subUrl, fleet.proxyPrefs.value.clashApiUrl, secret)
+  })
+  app.post('/api/agent/chat', (req) => {
+    const { message, batchId } = ChatRequest.parse(req.body)
+    return master.chat(message, batchId)
+  })
+  app.post('/api/tools/:id', (req) => master.call(key.parse(req.params).id, req.body, { fromMcp: true }))
+  const root = fileURLToPath(new URL('../../../web/dist/', import.meta.url))
+  if (options.serveWeb && existsSync(root)) await app.register(staticPlugin, { root })
+  return { app, fleet, master }
+}

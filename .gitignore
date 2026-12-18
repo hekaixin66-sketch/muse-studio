@@ -1,0 +1,34 @@
+# Runtime local data (SQLite DB, DPAPI vault, browser profiles, artifacts)
+data/
+*.db
+*.db-shm
+*.db-wal
+*.lock
+
+# Secrets & environment files
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Node & build outputs
+node_modules/
+dist/
+*.tsbuildinfo
+*.log
+coverage/
+
+# Python virtualenvs & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+playwright-report/
+test-results/

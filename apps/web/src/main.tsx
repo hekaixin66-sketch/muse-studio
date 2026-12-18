@@ -11,7 +11,7 @@ import '@fontsource/jetbrains-mono/600.css'
 import '@fontsource/noto-sans-sc/400.css'
 import '@fontsource/noto-sans-sc/500.css'
 import '@fontsource/noto-sans-sc/700.css'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import type { Account, Approval, Settings, SSEEvent } from '@muse/shared'
@@ -78,11 +78,11 @@ function App() {
     }
   }, [theme])
 
-  const toggleTheme = () => {
+  const toggleTheme = useCallback(() => {
     document.documentElement.classList.add('theme-fade')
     setTheme((t) => (t === 'dark' ? 'light' : 'dark'))
     window.setTimeout(() => document.documentElement.classList.remove('theme-fade'), 220)
-  }
+  }, [])
 
   const account = selected ? accounts.find((a) => a.accountId === selected.id) : undefined
   const pendingApprovalItems = approvals.filter((a) => a.status === 'pending').length
@@ -117,7 +117,8 @@ function App() {
           },
         })
     }
-    const tick = setInterval(() => setNow(Date.now()), 1000)
+    // 2s cadence keeps relative timers accurate without re-rendering the app every second
+    const tick = setInterval(() => setNow(Date.now()), 2000)
     const problem = (e: Event) => notify((e as CustomEvent).detail)
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -142,22 +143,83 @@ function App() {
     }
   }, [notice])
 
-  const openBatch = (id: string) => {
+  const openBatch = useCallback((id: string) => {
     setBatch(id)
     setPage(2)
-  }
+  }, [])
 
-  const openFleet = (opts?: FleetFilter) => {
+  const openFleet = useCallback((opts?: FleetFilter) => {
     setPreset(opts?.preset ?? 'all')
     setFleetGroup(opts?.group ?? '')
     setFleetMood(opts?.mood ?? '')
     setPage(1)
-  }
+  }, [])
 
-  const openNewBatch = (draft?: BatchDraft) => {
+  const openNewBatch = useCallback((draft?: BatchDraft) => {
     setBatchDraft(draft)
     setModal('new')
-  }
+  }, [])
+
+  const openAccount = useCallback((id: string, date?: string) => setSelected({ id, date }), [])
+  const openTask = useCallback((id: string) => setTask(id), [])
+  const openBatches = useCallback(() => setPage(2), [])
+  const openApprovals = useCallback(() => setPage(4), [])
+  const openToday = useCallback(() => setPage(3), [])
+  const openOverview = useCallback(() => setPage(0), [])
+  const openNewAccount = useCallback(() => setModal('account'), [])
+  const openCommand = useCallback(() => setModal('cmd'), [])
+  const resetFleetFilter = useCallback(() => {
+    setPreset('all')
+    setFleetGroup('')
+    setFleetMood('')
+  }, [])
+
+  const contextValue = useMemo(
+    () => ({
+      settings,
+      accounts,
+      now,
+      live,
+      lastSyncedAt,
+      streams,
+      theme,
+      toggleTheme,
+      notify,
+      openAccount,
+      openTask,
+      openBatch,
+      openBatches,
+      openFleet,
+      openApprovals,
+      openToday,
+      openOverview,
+      openNewBatch,
+      openNewAccount,
+      openCommand,
+    }),
+    [
+      settings,
+      accounts,
+      now,
+      live,
+      lastSyncedAt,
+      streams,
+      theme,
+      toggleTheme,
+      notify,
+      openAccount,
+      openTask,
+      openBatch,
+      openBatches,
+      openFleet,
+      openApprovals,
+      openToday,
+      openOverview,
+      openNewBatch,
+      openNewAccount,
+      openCommand,
+    ],
+  )
 
   const shortcutHint =
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘K' : 'Ctrl+K'
@@ -165,30 +227,7 @@ function App() {
     page === 2 && batch ? `批次 ${batch.slice(0, 8)}` : pages[page]?.label ?? '全局'
 
   return (
-    <Context.Provider
-      value={{
-        settings,
-        accounts,
-        now,
-        live,
-        lastSyncedAt,
-        streams,
-        theme,
-        toggleTheme,
-        notify,
-        openAccount: (id, date) => setSelected({ id, date }),
-        openTask: setTask,
-        openBatch,
-        openBatches: () => setPage(2),
-        openFleet,
-        openApprovals: () => setPage(4),
-        openToday: () => setPage(3),
-        openOverview: () => setPage(0),
-        openNewBatch,
-        openNewAccount: () => setModal('account'),
-        openCommand: () => setModal('cmd'),
-      }}
-    >
+    <Context.Provider value={contextValue}>
       <header>
         <button className="brand" onClick={() => setPage(0)}>
           <span className="brand-mark" aria-hidden="true">
@@ -286,11 +325,7 @@ function App() {
               preset={preset}
               initialGroup={fleetGroup}
               initialMood={fleetMood}
-              reset={() => {
-                setPreset('all')
-                setFleetGroup('')
-                setFleetMood('')
-              }}
+              reset={resetFleetFilter}
             />
           ) : page === 2 ? (
             <Batches selected={batch} select={setBatch} />

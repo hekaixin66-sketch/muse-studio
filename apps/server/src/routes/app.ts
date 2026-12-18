@@ -381,8 +381,8 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     return parseClashSubscription(subUrl, fleet.proxyPrefs.value.clashApiUrl, secret)
   })
   app.post('/api/agent/chat', (req) => {
-    const { message, batchId } = ChatRequest.parse(req.body)
-    return master.chat(message, batchId)
+    const { message, batchId, history } = ChatRequest.parse(req.body)
+    return master.chat(message, batchId, history)
   })
   app.post('/api/tools/:id', (req) => master.call(key.parse(req.params).id, req.body, { fromMcp: true }))
   const root = fileURLToPath(new URL('../../../web/dist/', import.meta.url))

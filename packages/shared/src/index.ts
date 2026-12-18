@@ -261,9 +261,21 @@ export const UpdateSettings = Settings.omit({ hasKey: true }).extend({
   useProxy: z.boolean().optional(),
 })
 export const Decision = z.object({ decision: z.enum(['approved', 'rejected']) })
+export const ChatHistoryItem = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().min(1).max(2000),
+})
+export type ChatHistoryItem = z.infer<typeof ChatHistoryItem>
+export const ToolTraceEntry = z.object({
+  name: z.string(),
+  ok: z.boolean(),
+  summary: z.string(),
+})
+export type ToolTraceEntry = z.infer<typeof ToolTraceEntry>
 export const ChatRequest = z.object({
   message: z.string().trim().min(1).max(4000),
   batchId: id.optional(),
+  history: z.array(ChatHistoryItem).max(20).optional(),
 })
 export const ChatResponse = z.object({
   message: z.string(),
@@ -271,6 +283,7 @@ export const ChatResponse = z.object({
   progress: Progress.optional(),
   report: BatchSummary.optional(),
   batchId: id.optional(),
+  toolTrace: z.array(ToolTraceEntry).optional(),
 })
 export type ChatResponse = z.infer<typeof ChatResponse>
 const validTimeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)

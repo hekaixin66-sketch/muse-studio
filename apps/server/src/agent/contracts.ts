@@ -1,8 +1,18 @@
 import { z } from 'zod'
-import { ConfirmBatch, PreviewRequest, day } from '@muse/shared'
+import { ConfirmBatch, ConnectionState, DriverKind, PreviewRequest, day } from '@muse/shared'
 const id = z.string().min(1).max(128)
-export const tools = {
-  list_muses: { description: '列出 Muse 账号和三态', schema: z.object({}) },
+
+const coreTools = {
+  list_muses: {
+    description:
+      '列出 Muse 账号和三态，可按驱动（protocol/connector/mock）、标签、连接态或仅空闲可派发过滤',
+    schema: z.object({
+      driver: DriverKind.optional(),
+      tag: z.string().trim().max(32).optional(),
+      connection: ConnectionState.optional(),
+      onlyIdle: z.boolean().optional(),
+    }),
+  },
   get_muse_status: { description: '按账号 ID 查看状态', schema: z.object({ accountId: id }) },
   get_today_activity: {
     description: '按本地日期获取全队活动',
@@ -38,5 +48,56 @@ export const tools = {
     description: '手动立即执行指定定时巡检或日报归档任务',
     schema: z.object({ scheduleId: id }),
   },
-}
+} as const
+
+const fleetTools = {
+  get_fleet_summary: {
+    description:
+      '获取舰队实时概览：按驱动分组的账号数（protocol/connector/mock）、连接态与执行态分布、待审批数量与可用分组标签',
+    schema: z.object({}),
+  },
+  plan_batch: {
+    description: '使用 AI 任务拆解规划器将大目标拆解为最多 50 个并发分片（仅生成计划，不会派发）',
+    schema: z.object({
+      goal: z.string().min(1).max(2000),
+      maxShards: z.number().int().min(1).max(50).optional(),
+    }),
+  },
+  reconcile_muse: {
+    description:
+      '按需同步对账：指定账号 ID 同步单个账号，否则最多同步 10 个过时（stale）或待核查（delivery_uncertain）账号',
+    schema: z.object({
+      accountId: z.string().min(1).max(128).optional(),
+      staleOnly: z.boolean().optional(),
+    }),
+  },
+  restore_muse_auth: {
+    description: '为离线或不可用账号重新连接 / 恢复在线会话',
+    schema: z.object({ accountId: id }),
+  },
+  tag_muse: {
+    description: '更新指定账号的分组标签（最多 12 个）',
+    schema: z.object({
+      accountId: id,
+      tags: z.array(z.string().min(1).max(24)).max(12),
+    }),
+  },
+} as const
+
+/**
+ * Keep the original 12 MCP/core tools enumerable (existing MCP clients rely on
+ * `Object.entries(tools)` exposing the core contract), while the 5 Phase B fleet
+ * management tools are directly accessible as `tools.get_fleet_summary` etc.
+ */
+export const tools = Object.defineProperties(
+  { ...coreTools },
+  Object.fromEntries(
+    Object.entries(fleetTools).map(([name, tool]) => [
+      name,
+      { value: tool, enumerable: false, writable: false, configurable: false },
+    ]),
+  ),
+) as typeof coreTools & typeof fleetTools
+
+export const fleetToolNames = Object.keys(fleetTools) as Array<keyof typeof fleetTools>
 export type ToolName = keyof typeof tools

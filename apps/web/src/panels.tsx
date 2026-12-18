@@ -136,7 +136,7 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
     mutationFn: () =>
       api<PlanBatchResult>('batches/plan', {
         goal: instruction,
-        maxShards: Math.max(2, Math.min(20, accounts.length || 5)),
+        maxShards: Math.max(2, Math.min(50, accounts.length || 5)),
       }),
     onSuccess: (res) => {
       setStrategy(res.strategy)
@@ -332,7 +332,7 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
             </div>
           )}
           <small className="block">
-            仅选择在线且无受控任务的模拟或 Connector 账号。预览后需手动确认。
+            仅选择在线且无受控任务的真实协议、Connector 或模拟账号（同一批次不可混派不同驱动）。预览后需手动确认。
           </small>
           <button
             className="primary w-full"
@@ -1241,6 +1241,22 @@ export function CommandPalette({ close }: { close: () => void }) {
 
 type Message = ChatResponse & { user?: boolean }
 
+const AGENT_CHAT_STORAGE_KEY = 'muse-studio-agent-chat'
+
+function loadAgentMessages(): Message[] {
+  try {
+    const raw = sessionStorage.getItem(AGENT_CHAT_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return []
+    return parsed.filter(
+      (m): m is Message => Boolean(m) && typeof m === 'object' && typeof m.message === 'string',
+    )
+  } catch {
+    return []
+  }
+}
+
 export function AssistantDock({
   expanded,
   setExpanded,
@@ -1252,23 +1268,65 @@ export function AssistantDock({
   batchId?: string
   contextLabel: string
 }) {
-  const [messages, setMessages] = useState<Message[]>([])
+  const [messages, setMessages] = useState<Message[]>(loadAgentMessages)
   const [text, setText] = useState('')
   const { accounts, settings, openBatch } = useFleet()
   const list = useRef<HTMLDivElement>(null)
+  const epochRef = useRef(0)
+
+  useEffect(() => {
+    try {
+      if (messages.length === 0) sessionStorage.removeItem(AGENT_CHAT_STORAGE_KEY)
+      else sessionStorage.setItem(AGENT_CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-80)))
+    } catch {
+      // ignore storage quota / privacy mode errors
+    }
+  }, [messages])
 
   const chat = useMutation({
-    mutationFn: (message: string) => api<ChatResponse>('agent/chat', { message, batchId }),
-    onSuccess: (response) => setMessages((m) => [...m, response]),
-    onError: (err) => setMessages((m) => [...m, { message: err.message }]),
+    mutationFn: (vars: {
+      message: string
+      history: Array<{ role: 'user' | 'assistant'; content: string }>
+      epoch: number
+    }) =>
+      api<ChatResponse>('agent/chat', {
+        message: vars.message,
+        ...(batchId ? { batchId } : {}),
+        ...(vars.history.length ? { history: vars.history } : {}),
+      }),
+    onSuccess: (response, vars) => {
+      if (vars.epoch !== epochRef.current) return
+      setMessages((m) => [...m, response])
+    },
+    onError: (err, vars) => {
+      if (vars.epoch !== epochRef.current) return
+      setMessages((m) => [...m, { message: err.message }])
+    },
   })
 
   function send(value: string) {
     if (!value.trim() || chat.isPending) return
     setExpanded(true)
+    const history = messages
+      .filter((m) => m.message.trim().length > 0)
+      .slice(-10)
+      .map((m) => ({
+        role: m.user ? ('user' as const) : ('assistant' as const),
+        content: m.message.slice(0, 2000),
+      }))
     setMessages((m) => [...m, { user: true, message: value }])
     setText('')
-    chat.mutate(value)
+    chat.mutate({ message: value, history, epoch: epochRef.current })
+  }
+
+  function clearChat() {
+    epochRef.current++
+    setMessages([])
+    try {
+      sessionStorage.removeItem(AGENT_CHAT_STORAGE_KEY)
+    } catch {
+      // ignore storage errors
+    }
   }
 
   useEffect(() => {
@@ -1306,7 +1364,7 @@ export function AssistantDock({
             />
           </form>
           <div className="dock-chips">
-            {['总结进度', '今天做了什么', '查待审批'].map((q) => (
+            {['舰队概览', '总结进度', '查待审批', '全员对账'].map((q) => (
               <button key={q} className="tiny-btn" disabled={chat.isPending} onClick={() => send(q)}>
                 {q}
               </button>
@@ -1333,6 +1391,14 @@ export function AssistantDock({
               </small>
             </div>
             <button
+              className="tiny-btn"
+              aria-label="清空对话"
+              disabled={!messages.length && !chat.isPending}
+              onClick={clearChat}
+            >
+              清空
+            </button>
+            <button
               className="icon"
               aria-label="收起智能体"
               onClick={() => setExpanded(false)}
@@ -1348,6 +1414,19 @@ export function AssistantDock({
             </div>
             {messages.map((m, i) => (
               <div className={'bubble ' + (m.user ? 'mine' : '')} key={i}>
+                {!m.user && m.toolTrace && m.toolTrace.length > 0 && (
+                  <div className="flex flex-wrap gap-1" aria-label="已调用工具">
+                    {m.toolTrace.map((t, idx) => (
+                      <span
+                        key={`${t.name}-${idx}`}
+                        title={t.summary}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border border-[var(--hairline)] bg-[var(--surface-raised)] text-[var(--ink-secondary)]"
+                      >
+                        {t.ok ? '✓' : '✗'} {t.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <p>{m.message}</p>
                 {m.progress && <Meter p={m.progress} />}
                 {m.preview && (
@@ -1389,16 +1468,18 @@ export function AssistantDock({
 
           <div className="composer">
             <div className="flex flex-wrap gap-1.5 mb-2.5">
-              {['总结进度', '今天做了什么', '查待审批', '给调研组派发任务'].map((t) => (
-                <button
-                  key={t}
-                  className="tiny-btn"
-                  onClick={() => send(t)}
-                  disabled={chat.isPending}
-                >
-                  {t}
-                </button>
-              ))}
+              {['舰队概览', '总结进度', '今天做了什么', '查待审批', '全员对账', '给调研组派发任务'].map(
+                (t) => (
+                  <button
+                    key={t}
+                    className="tiny-btn"
+                    onClick={() => send(t)}
+                    disabled={chat.isPending}
+                  >
+                    {t}
+                  </button>
+                ),
+              )}
             </div>
             <div className="prompt">
               <textarea

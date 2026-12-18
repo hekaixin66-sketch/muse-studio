@@ -48,6 +48,7 @@ export function MuseOfficeCanvas({
   filterGroup,
   filterQuery,
   focusGroup,
+  selectedId,
   onClearFocus,
   onSelectAccount,
 }: {
@@ -58,6 +59,7 @@ export function MuseOfficeCanvas({
   filterGroup: string
   filterQuery: string
   focusGroup: string
+  selectedId?: string
   onClearFocus: () => void
   onSelectAccount: (id: string) => void
 }) {
@@ -68,6 +70,10 @@ export function MuseOfficeCanvas({
   const agentsRef = useRef<Map<string, OfficeAgent>>(new Map())
   const reservedSpotsRef = useRef<Map<string, string>>(new Map())
   const seqRef = useRef(1)
+  // Deferred pathfinding queue (max 8 new paths per effect pass / frame)
+  const pendingPathsRef = useRef<Map<string, { to: Point; nodeId: string }>>(new Map())
+  // Redraw trigger used while the animation is paused
+  const dirtyRef = useRef(true)
 
   const prefersReduced =
     typeof window !== 'undefined' &&
@@ -135,7 +141,25 @@ export function MuseOfficeCanvas({
     const halfH = WORLD_H / (2 * cam.targetZoom)
     cam.targetCx = Math.max(halfW, Math.min(WORLD_W - halfW, cam.targetCx))
     cam.targetCy = Math.max(halfH, Math.min(WORLD_H - halfH, cam.targetCy))
+    dirtyRef.current = true
   }
+
+  // Redraw the paused frame whenever visible scene inputs change
+  useEffect(() => {
+    dirtyRef.current = true
+  }, [
+    accounts,
+    selectedId,
+    theme,
+    focusGroup,
+    hoveredId,
+    filterMood,
+    filterGroup,
+    filterQuery,
+    labelMode,
+    pendingApprovalsCount,
+    paused,
+  ])
 
   // Focus camera cleanly when focusGroup changes (always clamped to world bounds)
   useEffect(() => {
@@ -144,6 +168,7 @@ export function MuseOfficeCanvas({
       cam.targetCx = WORLD_W / 2
       cam.targetCy = WORLD_H / 2
       cam.targetZoom = 1
+      dirtyRef.current = true
       return
     }
     const r = getFocusRectForGroup(focusGroup)
@@ -382,6 +407,9 @@ export function MuseOfficeCanvas({
     const seats = assignStableSeats(accounts)
     const map = agentsRef.current
     const alive = new Set<string>()
+    // Cap synchronous pathfinding in each effect pass (e.g. 50 accounts crossing
+    // the 35s busy threshold at once); the rest are staggered via pendingPathsRef.
+    const pathBudget = { remaining: 8 }
 
     // Deterministic order so Lounge cushion allocation never flickers across renders
     const sorted = [...accounts].sort((a, b) => a.accountId.localeCompare(b.accountId))
@@ -420,16 +448,24 @@ export function MuseOfficeCanvas({
         existing.seat = seat
         if (existing.mood !== mood) {
           existing.mood = mood
+          pendingPathsRef.current.delete(acc.accountId)
           if (mood === 'offline') {
             releaseSpot(existing)
             existing.path = []
             existing.waitTimer = 9999
           } else {
             const next = pickSpotForMood(existing, mood, seqRef.current++, false)
-            existing.path = findOfficePath({ x: existing.x, y: existing.y }, next.to, next.nodeId)
             existing.roamKind = next.roamKind
             existing.carryingDoc = next.carryingDoc
             existing.waitTimer = next.wait
+            if (pathBudget.remaining > 0) {
+              pathBudget.remaining--
+              existing.path = findOfficePath({ x: existing.x, y: existing.y }, next.to, next.nodeId)
+            } else {
+              // Defer expensive A* path search; agent stays put until staggered flush
+              existing.path = []
+              pendingPathsRef.current.set(acc.accountId, { to: next.to, nodeId: next.nodeId })
+            }
           }
         }
       }
@@ -439,6 +475,7 @@ export function MuseOfficeCanvas({
       if (!alive.has(id)) {
         releaseSpot(ag)
         map.delete(id)
+        pendingPathsRef.current.delete(id)
       }
     }
   }, [accounts, now])
@@ -455,6 +492,7 @@ export function MuseOfficeCanvas({
       renderStaticOffice(octx, themeRef.current)
     }
     staticCanvasRef.current = off
+    dirtyRef.current = true
   }
 
   useEffect(() => {
@@ -479,6 +517,7 @@ export function MuseOfficeCanvas({
     let lastTs = performance.now()
     let elapsedSec = 0
     let visible = true
+    let pausedDrawn = false
 
     const resize = () => {
       const wrap = wrapRef.current
@@ -491,6 +530,7 @@ export function MuseOfficeCanvas({
       canvas.style.height = cssH + 'px'
       canvas.width = Math.round(cssW * dpr)
       canvas.height = Math.round(cssH * dpr)
+      dirtyRef.current = true
       if (!staticCanvasRef.current) rebuildStaticCache()
     }
 
@@ -517,11 +557,38 @@ export function MuseOfficeCanvas({
       cam.cx += (cam.targetCx - cam.cx) * lerp
       cam.cy += (cam.targetCy - cam.cy) * lerp
       cam.zoom += (cam.targetZoom - cam.zoom) * lerp
+      const cameraMoving =
+        Math.abs(cam.targetCx - cam.cx) > 0.01 ||
+        Math.abs(cam.targetCy - cam.cy) > 0.01 ||
+        Math.abs(cam.targetZoom - cam.zoom) > 0.001
+
+      const isPaused = pausedRef.current
+      if (isPaused) {
+        // Skip redundant 60fps redraws once the paused frame is on screen;
+        // still redraw promptly when any visible input / canvas size / camera changes.
+        if (pausedDrawn && !dirtyRef.current && !cameraMoving) {
+          lastTs = ts
+          return
+        }
+      } else {
+        pausedDrawn = false
+      }
 
       const agents = [...agentsRef.current.values()]
       const byId = accountsByIdRef.current
+      // Maximum 8 findOfficePath recomputations per frame, including deferred
+      // mood-transition paths and spontaneous roam destinations.
+      let framePathBudget = 8
 
-      if (!pausedRef.current) {
+      if (!isPaused) {
+        for (const [id, pending] of pendingPathsRef.current) {
+          if (framePathBudget <= 0) break
+          pendingPathsRef.current.delete(id)
+          const ag = agentsRef.current.get(id)
+          if (!ag || ag.mood === 'offline' || ag.path.length > 0) continue
+          framePathBudget--
+          ag.path = findOfficePath({ x: ag.x, y: ag.y }, pending.to, pending.nodeId)
+        }
         elapsedSec += dt
 
         let movingCount = 0
@@ -562,8 +629,13 @@ export function MuseOfficeCanvas({
               const allowRoam = movingCount < 5
               const next = pickSpotForMood(ag, ag.mood, seqRef.current++, allowRoam)
               if (Math.hypot(next.to.x - ag.x, next.to.y - ag.y) > 8) {
-                ag.path = findOfficePath({ x: ag.x, y: ag.y }, next.to, next.nodeId)
-                if (ag.path.length > 0) movingCount++
+                if (framePathBudget > 0) {
+                  framePathBudget--
+                  ag.path = findOfficePath({ x: ag.x, y: ag.y }, next.to, next.nodeId)
+                  if (ag.path.length > 0) movingCount++
+                } else {
+                  pendingPathsRef.current.set(ag.accountId, { to: next.to, nodeId: next.nodeId })
+                }
               }
               ag.roamKind = next.roamKind
               ag.carryingDoc = next.carryingDoc
@@ -724,6 +796,11 @@ export function MuseOfficeCanvas({
       }
 
       ctx.restore()
+
+      if (isPaused) {
+        pausedDrawn = true
+        dirtyRef.current = false
+      }
     }
 
     raf = requestAnimationFrame(frame)
@@ -763,6 +840,7 @@ export function MuseOfficeCanvas({
     camRef.current.targetCx = WORLD_W / 2
     camRef.current.targetCy = WORLD_H / 2
     camRef.current.targetZoom = 1
+    dirtyRef.current = true
     onClearFocus()
   }
 
@@ -810,6 +888,7 @@ export function MuseOfficeCanvas({
               camRef.current.targetCx = dragRef.current.cx - dx / scale
               camRef.current.targetCy = dragRef.current.cy - dy / scale
               clampCamera()
+              dirtyRef.current = true
               return
             }
             const hit = hitTest(e.clientX, e.clientY)

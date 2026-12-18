@@ -5,6 +5,7 @@ import type {
   AccountProxyMode,
   BrowserChoice,
   ConnectorTokenResponse,
+  DriverKind,
   DurableEvent,
   ProtocolAccountInfo,
   ProtocolBrowserTask,
@@ -25,7 +26,6 @@ import {
   freshness,
   getMuseMood,
   groupLabel,
-  isIdle,
   MoodBadge,
   moodMeta,
   MuseAvatar,
@@ -51,6 +51,48 @@ const MOOD_TABS: { key: MuseMood | ''; label: string }[] = [
   { key: 'offline', label: '离线' },
 ]
 
+const DRIVER_FILTERS: { key: 'all' | DriverKind; label: string }[] = [
+  { key: 'all', label: '全部驱动' },
+  { key: 'protocol', label: '真实协议' },
+  { key: 'connector', label: 'Connector' },
+  { key: 'mock', label: '模拟' },
+]
+
+function driverShort(driver: DriverKind): string {
+  return driver === 'protocol' ? '真实' : driver === 'connector' ? 'CONN' : '模拟'
+}
+
+function driverFull(driver: DriverKind): string {
+  return driver === 'protocol' ? '真实协议' : driver === 'connector' ? 'Connector' : '模拟'
+}
+
+/** Aligns with backend dispatch eligibility: online + idle | completed | failed. */
+function canDispatch(a: Account): boolean {
+  return a.connection === 'online' && ['idle', 'completed', 'failed'].includes(a.execution)
+}
+
+function DriverBadge({ driver }: { driver: DriverKind }) {
+  const style =
+    driver === 'protocol'
+      ? { color: 'var(--info)', borderColor: 'var(--info-border)', background: 'var(--info-bg)' }
+      : driver === 'connector'
+        ? { color: 'var(--warn)', borderColor: 'var(--warn-border)', background: 'var(--warn-bg)' }
+        : {
+            color: 'var(--ink-secondary)',
+            borderColor: 'var(--hairline)',
+            background: 'var(--surface-raised)',
+          }
+  return (
+    <span
+      className="rail-tag shrink-0"
+      title={`接入驱动：${driverFull(driver)}`}
+      style={{ border: '1px solid', ...style }}
+    >
+      {driverShort(driver)}
+    </span>
+  )
+}
+
 export function Wall({
   preset,
   initialGroup,
@@ -68,6 +110,7 @@ export function Wall({
   const [group, setGroup] = useState(initialGroup)
   const [mood, setMood] = useState<MuseMood | ''>(initialMood)
   const [state, setState] = useState('')
+  const [driverFilter, setDriverFilter] = useState<'all' | DriverKind>('all')
   const [selectMode, setSelectMode] = useState(false)
   const [picked, setPicked] = useState<string[]>([])
 
@@ -83,11 +126,27 @@ export function Wall({
 
   const shown = accounts.filter((a) => {
     if (!presetMeta[preset].filter(a)) return false
+    if (driverFilter !== 'all' && a.driver !== driverFilter) return false
     if (group && primaryGroup(a) !== group) return false
     if (mood && getMuseMood(a, now) !== mood) return false
     if (state && ![a.connection, a.execution, a.freshness].some((v) => v === state)) return false
     const q = search.trim().toLowerCase()
-    if (q && ![a.name, a.accountId, a.step, ...a.tags].join(' ').toLowerCase().includes(q)) return false
+    if (
+      q &&
+      ![
+        a.name,
+        a.accountId,
+        a.step,
+        ...a.tags,
+        a.driver,
+        driverFull(a.driver),
+        driverShort(a.driver),
+      ]
+        .join(' ')
+        .toLowerCase()
+        .includes(q)
+    )
+      return false
     return true
   })
 
@@ -126,6 +185,17 @@ export function Wall({
             {allGroups.map((g) => (
               <option key={g} value={g}>
                 {groupLabel(g)}
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="接入驱动"
+            value={driverFilter}
+            onChange={(e) => setDriverFilter(e.target.value as 'all' | DriverKind)}
+          >
+            {DRIVER_FILTERS.map((d) => (
+              <option key={d.key} value={d.key}>
+                {d.label}
               </option>
             ))}
           </select>
@@ -193,9 +263,9 @@ export function Wall({
           <div className="flex items-center gap-2 ml-auto">
             <button
               className="tiny-btn"
-              onClick={() => setPicked(shown.filter(isIdle).map((a) => a.accountId))}
+              onClick={() => setPicked(shown.filter(canDispatch).map((a) => a.accountId))}
             >
-              全选空闲 ({shown.filter(isIdle).length})
+              全选空闲 ({shown.filter(canDispatch).length})
             </button>
             <span className="text-xs font-medium text-[var(--ink)]">已选 {picked.length}</span>
             <button
@@ -258,6 +328,7 @@ export function Wall({
                     <div className="flex items-center gap-2">
                       <MuseAvatar account={a} now={now} size={28} />
                       <button className="link font-medium text-[var(--ink)]">{a.name}</button>
+                      <DriverBadge driver={a.driver} />
                     </div>
                   </td>
                   <td>{a.tags.join(' · ') || '未分组'}</td>
@@ -313,7 +384,10 @@ export function Wall({
                   <MuseAvatar account={a} now={now} size={48} />
                   <div className="grow min-w-0">
                     <div className="flex items-center justify-between gap-2">
-                      <strong className="truncate">{a.name}</strong>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <strong className="truncate">{a.name}</strong>
+                        <DriverBadge driver={a.driver} />
+                      </div>
                       {selectMode ? (
                         <input
                           type="checkbox"

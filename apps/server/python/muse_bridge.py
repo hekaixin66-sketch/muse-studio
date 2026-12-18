@@ -21,6 +21,7 @@ import json
 import mimetypes
 import os
 import re
+import struct
 import sys
 import threading
 import time
@@ -97,10 +98,40 @@ def _classify_error(exc: Exception) -> tuple[str, str]:
     return "BRIDGE_ERROR", f"协议调用失败 ({name})"
 
 
+def _enable_chunked_noise_send(gw: Any) -> Any:
+    """Fragment outgoing ServiceRequest payloads into <=60 KiB NoiseTransportFrame chunks.
+
+    muse-cli 0.3.34 reassembles chunked NoiseTransportFrames on receive but hardcodes
+    total_chunks=1 on send, which hits Noise's 65535-byte single-message limit for any
+    inline image/file or 512 KiB fs.write chunk.
+    """
+    from muse_cli.gateway import NoiseTransportFrame, ServiceRequest
+
+    max_chunk = 60_000
+
+    def _send_envelope(service_id: int, frame_bytes: bytes) -> None:
+        outer = ServiceRequest(service=service_id, payload=frame_bytes).SerializeToString()
+        chunk_id = struct.unpack("<q", os.urandom(8))[0]
+        total = max(1, (len(outer) + max_chunk - 1) // max_chunk)
+        with gw._send_lock:
+            for idx in range(total):
+                part = outer[idx * max_chunk : (idx + 1) * max_chunk]
+                fr = NoiseTransportFrame(
+                    chunk_id=chunk_id,
+                    chunk_index=idx,
+                    total_chunks=total,
+                    payload=part,
+                )
+                gw.ws.send_bytes(bytes(gw.noise.encrypt(fr.SerializeToString())))
+
+    gw._send_envelope = _send_envelope
+    return gw
+
+
 def _open_gateway(cookies: str) -> Any:
     from muse_cli.gateway import Gateway
 
-    return Gateway(cookies)
+    return _enable_chunked_noise_send(Gateway(cookies))
 
 
 def _acquire_gateway(account_id: str, cookies: str, use_pool: bool = True) -> tuple[threading.Lock, Any, tuple[str, str]]:

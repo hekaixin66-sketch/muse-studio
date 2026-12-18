@@ -43,7 +43,7 @@
   - Isolated Python sidecar (`muse-cli` + `curl_cffi`) pooled strictly by proxy bucket — supports global & per-account **Direct / Clash subscription & node selector / dedicated Static IP** proxies without fallback leaks;
   - Isolated Chrome / Edge / Chromium / Brave profile login & manual Cookie import (headless Linux servers automatically prioritize Cookie import);
   - Cross-platform encrypted credential vault (AES-256-GCM envelope backed by **Windows DPAPI / macOS Keychain / Linux Secret Service**, plus `keyfile (0600)` / env key / `scrypt` passphrase for headless VPS);
-  - Built-in **Live Chat** (Markdown, images, HTTP `Range` video playback, audio, strictly sandboxed HTML iframe preview) and **VM Live Browser Viewer**.
+  - Built-in **Two-Way Multimodal Live Chat & Batch Attachments** (send images, files, and videos up to 50 MiB to single Muses via picker/paste/drag-drop or broadcast across batches; render Markdown, images, HTTP `Range` video, audio, strictly sandboxed HTML previews) and **VM Live Browser Viewer**.
 - **Multi-Provider AI & Smart Orchestration**:
   - One-click presets for **OpenAI / DeepSeek / SiliconFlow / OpenRouter / local Ollama (no API key required)**, proxy-routed LLM calls, model listing, connection diagnostics, and **AI Shard Batch Planner** (`POST /api/batches/plan`);
   - Supports **Broadcast**, **Sharded Map-Reduce (`{{item}}`)**, and **Least-Busy Load Balancing**, plus deterministic SQL metrics paired with 10-way hierarchical batch summarization.

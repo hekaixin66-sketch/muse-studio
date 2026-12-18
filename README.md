@@ -45,7 +45,7 @@
   - 独立 Python Sidecar（`muse-cli` + `curl_cffi`）按代理出口分桶隔离，支持全局 / 单账号 **直连 / Clash 订阅解析与节点选择 / 静态独享 IP**；
   - 支持 Chrome / Edge / Chromium / Brave 独立 Profile 扫码登录与手动 Cookie 导入（无桌面 Linux VPS 自动切换 Cookie 导入模式）；
   - 跨平台加密凭据保险库（AES-256-GCM 信封加密，主密钥自动托管于 **Windows DPAPI / macOS Keychain / Linux Secret Service**，Headless 服务器支持 `keyfile (0600)` / 环境变量 / `scrypt` 口令）；
-  - 抽屉内建 **实时对话**（Markdown / 图片 / 支持 HTTP `Range` 的视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
+  - 抽屉内建 **实时双向多媒体对话**（支持向 Muse 发送图片/文件/视频、剪贴板粘贴与拖拽上传、批量派单附带多媒体附件；支持 Markdown / 图片 / HTTP `Range` 视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
 - **多模型 AI 支持与智能编排**：
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
   - 新建批次内置 **AI 拆解分片**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。

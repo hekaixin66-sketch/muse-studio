@@ -4,6 +4,16 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.3.0] - 2026-12-18
+
+### Added
+- **Phase C — Native Multimodal Sending to Meta Muse (Images / Files / Videos)**:
+  - **Local Staged Upload Store (`apps/server/src/core/uploads.ts`)**: `POST /api/uploads` (supports zero-overhead raw binary `application/octet-stream` up to 50 MiB + JSON base64), `GET /api/uploads`, XSS-safe `GET /api/uploads/:id/content` (`nosniff` + forced download on HTML/SVG), and `DELETE /api/uploads/:id`.
+  - **Native `muse.ai` Protocol Upload & Chunked Noise Transport (`apps/server/python/muse_bridge.py`)**:
+    - Added outgoing `NoiseTransportFrame` multi-frame fragmentation (`<= 60 KiB`/frame) fixing `muse-cli 0.3.34`'s 65535-byte Noise send limit.
+    - Inline native `image` / `file` items (`< 8 MiB`, 12 MiB total budget) and automatic 512 KiB chunked `fs.write` → `fs.stat` → `fs.rename` staging into `workspace/user/files/...` + `file_ref` items for large files/videos (live-verified against `muse.ai` gateway).
+  - **Single-Muse Chat & One-Click Fleet Batch Attachments**: Send images, PDFs, ZIPs, audio, and videos (up to 6 attachments / 50 MiB each) via single-account `ProtocolLiveChat` (picker, `Ctrl+V` clipboard paste, drag & drop, attachment-only sends) AND via `NewBatch` / `POST /api/batches/preview` / `POST /api/dispatch/submit` to broadcast/shard across all selected Muses.
+
 ## [0.2.1] - 2026-12-18
 
 ### Added & Hardened

@@ -1,6 +1,6 @@
 import Fastify from 'fastify'
 import staticPlugin from '@fastify/static'
-import { existsSync } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
 import {
@@ -27,12 +27,24 @@ import {
   UpdateProxySettings,
   UpdateSchedule,
   UpdateSettings,
+  UploadJsonRequest,
 } from '@muse/shared'
 import { Fleet, type Options } from '../core/fleet.js'
+import { UploadError } from '../core/uploads.js'
 import { Master } from '../agent/master.js'
 import { BridgeError } from '../drivers/muse/bridge.js'
 import { parseClashSubscription } from '../drivers/muse/proxy.js'
 import { VaultError } from '../vault/index.js'
+
+const uploadBodyLimit = 52 * 1024 * 1024
+function decodeHeader(value: string | string[] | undefined) {
+  if (typeof value !== 'string') return ''
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
 
 const key = z.object({ id: z.string().min(1).max(128) })
 const query = z.object({ date: day.optional() })
@@ -103,6 +115,11 @@ const safeErrors = new Set([
 ])
 export async function createApp(options: Options & { serveWeb?: boolean }) {
   const app = Fastify({ logger: false, bodyLimit: 65536 })
+  app.addContentTypeParser(
+    'application/octet-stream',
+    { parseAs: 'buffer', bodyLimit: uploadBodyLimit },
+    (_req, body, done) => done(null, body),
+  )
   const fleet = new Fleet(options)
   try {
     await fleet.start()
@@ -120,6 +137,7 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     const message = error instanceof Error ? error.message : ''
     const statusCode = (error as { statusCode?: number }).statusCode
     const code = (error as { code?: string }).code
+    if (error instanceof UploadError) return reply.code(error.status).send({ error: message })
     if (message === 'Connector 令牌无效' || message === '分发 API Key 无效或未启用') {
       return reply.code(401).send({ error: message })
     }
@@ -161,12 +179,17 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     if (req.url.startsWith('/api/')) {
       reply.header('Cache-Control', 'no-store')
       const allowEmptyPost = /^\/api\/connector\/[^/]+\/pull-task(?:\?|$)/.test(req.url)
+      const binaryUpload =
+        req.method === 'POST' &&
+        req.routeOptions.url === '/api/uploads' &&
+        req.headers['content-type']?.split(';')[0].trim().toLowerCase() === 'application/octet-stream'
       const hasBody =
         (req.headers['content-length'] && req.headers['content-length'] !== '0') ||
         Boolean(req.headers['transfer-encoding'])
       if (
         ['POST', 'PUT', 'PATCH'].includes(req.method) &&
         !(allowEmptyPost && !hasBody) &&
+        !binaryUpload &&
         !req.headers['content-type']?.startsWith('application/json')
       )
         return reply.code(415).send({ error: '请使用 JSON' })
@@ -191,6 +214,40 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
       clients.delete(end)
       unsubscribe()
     })
+  })
+  app.post('/api/uploads', { bodyLimit: uploadBodyLimit }, (req) => {
+    if (Buffer.isBuffer(req.body)) {
+      return fleet.uploads.saveBuffer(
+        decodeHeader(req.headers['x-filename']),
+        decodeHeader(req.headers['x-mime-type']),
+        req.body,
+      )
+    }
+    const { filename, mimeType, dataBase64 } = UploadJsonRequest.parse(req.body)
+    return fleet.uploads.saveBase64(filename, mimeType, dataBase64)
+  })
+  app.get('/api/uploads', async () => fleet.uploads.list())
+  app.get('/api/uploads/:id/content', (req, reply) => {
+    const [item] = fleet.uploads.resolveMany([key.parse(req.params).id])
+    const inline =
+      !/\.(svgz?|html?|xhtml)$/i.test(item.filename) &&
+      ((item.mimeType.startsWith('image/') && !item.mimeType.includes('svg')) ||
+        /^(audio|video)\//.test(item.mimeType) ||
+        item.mimeType === 'application/pdf')
+    const encoded = encodeURIComponent(item.filename).replace(
+      /['()*]/g,
+      (c) => '%' + c.charCodeAt(0).toString(16),
+    )
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Content-Security-Policy', "sandbox; default-src 'none'")
+    reply.header('Cache-Control', 'private, max-age=3600')
+    reply.header('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encoded}`)
+    reply.type(item.mimeType)
+    return reply.send(createReadStream(item.localPath))
+  })
+  app.delete('/api/uploads/:id', async (req) => {
+    await fleet.uploads.remove(key.parse(req.params).id)
+    return { ok: true }
   })
   app.get('/api/accounts', async () => fleet.accounts())
   app.post('/api/accounts', (req) => fleet.create(CreateAccount.parse(req.body)))
@@ -235,10 +292,9 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
       Number.isFinite(limit) ? limit : 40,
     )
   })
-  app.post('/api/accounts/:id/protocol/chat/send', (req) => {
-    const body = ProtocolSendChat.parse(req.body)
-    return fleet.protocolSendChat(key.parse(req.params).id, body.text, body.sessionId)
-  })
+  for (const path of ['/api/accounts/:id/protocol/chat', '/api/accounts/:id/protocol/chat/send']) {
+    app.post(path, (req) => fleet.sendProtocolChat(key.parse(req.params).id, ProtocolSendChat.parse(req.body)))
+  }
   app.post('/api/accounts/:id/protocol/chat/cancel', (req) => {
     const body = ProtocolCancelChat.parse(req.body ?? {})
     return fleet.protocolCancelChat(key.parse(req.params).id, body.sessionId)

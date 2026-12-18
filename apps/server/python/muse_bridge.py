@@ -24,6 +24,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 import weakref
 from typing import Any
 
@@ -36,6 +37,10 @@ except Exception:
     pass
 
 GW_TTL_SECONDS = 240.0
+CHUNK_SIZE = 512 * 1024
+INLINE_SINGLE_MAX = 8 * 1024 * 1024
+INLINE_TOTAL_MAX = 12 * 1024 * 1024
+FILES_DIR = "workspace/user/files"
 _HATCH_MARKER_RE = re.compile(r"\[\[?hatch_[a-zA-Z0-9_.:-]+\]?\]")
 
 _STDOUT_LOCK = threading.Lock()
@@ -299,9 +304,10 @@ def _normalize_history_event(event: dict[str, Any]) -> dict[str, Any]:
                 "status": str(raw_card.get("status") or "") or None,
             }
 
-    # Also inspect raw payload.files as fallback
+    # Some user echoes only carry upload metadata, without display text.
     raw_files = payload.get("files") if isinstance(payload.get("files"), list) else []
-    for f in raw_files:
+    uploads = payload.get("uploads") if isinstance(payload.get("uploads"), list) else []
+    for f in raw_files + uploads:
         if isinstance(f, dict):
             _add_file(
                 str(f.get("path") or f.get("url") or ""),
@@ -344,6 +350,7 @@ def _normalize_history_event(event: dict[str, Any]) -> dict[str, Any]:
         "isProactivePush": proactive,
         "isFinalReply": is_final_reply,
         "files": norm_files,
+        "hasUploads": bool(raw_files or uploads),
         "html": html_content,
         "card": card_obj,
     }
@@ -389,6 +396,77 @@ def _normalize_approvals(raw: Any, now_ms: int) -> list[dict[str, Any]]:
             "url": "https://muse.ai/",
         })
     return out
+
+
+def _target_path(filename: str, seq: int) -> str:
+    stem, ext = os.path.splitext(filename.replace("\\", "/").rsplit("/", 1)[-1])
+    stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", stem).strip("._-")[:120] or "file"
+    ext = ext if re.fullmatch(r"\.[a-zA-Z0-9]{1,16}", ext) else ""
+    return f"{FILES_DIR}/{stem}_{seq}_{uuid.uuid4().hex[:4]}{ext}"
+
+
+def _upload_file(gw: Any, source: Any, size: int, final_path: str) -> None:
+    staged = size > CHUNK_SIZE
+    path = f"{FILES_DIR}/.upload-{uuid.uuid4()}.part" if staged else final_path
+    try:
+        remaining = size
+        while True:
+            count = min(remaining, CHUNK_SIZE)
+            chunk = source.read(count)
+            if len(chunk) != count:
+                raise IOError("incomplete local attachment")
+            first = remaining == size
+            gw.call_json("fs.write", body={
+                "path": path,
+                "data_base64": base64.b64encode(chunk).decode("ascii"),
+                "overwrite": first,
+                "append": not first,
+                "create_parent": first,
+            }, timeout=30)
+            remaining -= count
+            if not remaining:
+                break
+        if staged:
+            st = gw.call_json("fs.stat", body={"path": path}, timeout=15)
+            if st.get("kind") != "file" or int(st.get("size") or -1) != size:
+                raise IOError("incomplete staged attachment")
+            gw.call_json("fs.rename", body={
+                "source": path, "destination": final_path, "create_parent": True, "overwrite": True,
+            }, timeout=20)
+    except Exception:
+        if staged:
+            with contextlib.suppress(Exception):
+                gw.call_json("fs.delete", body={"path": path, "recursive": False}, timeout=10)
+        raise
+
+
+def _build_chat_items(gw: Any, text: str, attachments: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    inline_used = 0
+    # Use a fresh sequence per send to avoid overwriting older same-name uploads.
+    for seq, attachment in enumerate(attachments or [], time.time_ns()):
+        filename = attachment["filename"]
+        mime = attachment.get("mimeType") or "application/octet-stream"
+        item = {"mime_type": mime, "filename": filename}
+        with open(attachment["localPath"], "rb") as source:
+            size = os.fstat(source.fileno()).st_size
+            if attachment.get("size", size) != size:
+                raise IOError("attachment size changed")
+            if size < INLINE_SINGLE_MAX and inline_used + size <= INLINE_TOTAL_MAX:
+                data = source.read(size)
+                if len(data) != size:
+                    raise IOError("incomplete local attachment")
+                is_image = mime.startswith("image/") or attachment.get("kind") == "image"
+                item.update(type="image" if is_image else "file", data_base64=base64.b64encode(data).decode("ascii"))
+                inline_used += size
+            else:
+                path = _target_path(filename, seq)
+                _upload_file(gw, source, size, path)
+                item.update(type="file_ref", path=path)
+        items.append(item)
+    if text.strip():
+        items.append({"type": "text", "text": text})
+    return items
 
 
 def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
@@ -549,10 +627,11 @@ def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
                 session_id = str(params.get("sessionId") or "").strip()
                 text = str(params.get("text") or "")
                 node_id = str(params.get("nodeId") or "").strip()
-                if not text or not node_id:
-                    raise ValueError("chat.send requires text and nodeId")
+                attachments = params.get("attachments")
+                if not node_id or not (text.strip() or attachments):
+                    raise ValueError("chat.send requires nodeId and text or attachments")
                 send_body: dict[str, Any] = {
-                    "items": [{"type": "text", "text": text}],
+                    "items": _build_chat_items(gw, text, attachments),
                     "node_id": node_id,
                     "capabilities": {},
                 }

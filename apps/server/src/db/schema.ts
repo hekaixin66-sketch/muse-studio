@@ -105,3 +105,14 @@ CREATE INDEX IF NOT EXISTS protocol_attempts_task ON protocol_attempts(taskId,ge
 CREATE INDEX IF NOT EXISTS protocol_attempts_acct_state ON protocol_attempts(accountId,state);
 PRAGMA user_version=4;
 `
+
+// Installed by UploadStore when the optional attachment service is initialized.
+export const uploadSchema = `
+CREATE TABLE IF NOT EXISTS uploads(
+ id TEXT PRIMARY KEY, filename TEXT NOT NULL, mimeType TEXT NOT NULL, size INTEGER NOT NULL,
+ kind TEXT NOT NULL, storageName TEXT NOT NULL, createdAt TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batch_attachments(
+ batchId TEXT NOT NULL, uploadId TEXT NOT NULL, ord INTEGER NOT NULL, PRIMARY KEY(batchId,uploadId)
+);
+`

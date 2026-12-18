@@ -13,12 +13,14 @@ import type {
   ProtocolAccountInfo,
   ProtocolBrowserTask,
   ProtocolChatHistory,
+  ProtocolSendChat,
   ProtocolSession,
   ProxyTestRequest,
   ProxyTestResult,
   SyncCursor,
   SyncResult,
 } from '@muse/shared'
+import type { UploadStore } from '../../core/uploads.js'
 import type { Store } from '../../db/store.js'
 import type { Vault } from '../../vault/index.js'
 import { BridgeError, BridgePool, type BridgeTransport } from './bridge.js'
@@ -84,6 +86,8 @@ interface BridgeHistoryEvent {
   isProactivePush: boolean
   isFinalReply: boolean
   files: Array<{ name: string; path: string }>
+  uploads?: unknown[]
+  hasUploads?: boolean
 }
 
 interface BridgeApprovalItem {
@@ -100,6 +104,7 @@ interface BridgeApprovalItem {
 export class RealProtocolDriver implements MuseDriver {
   readonly bridge: BridgeTransport
   readonly browser: BrowserLoginManager
+  private readonly uploads?: UploadStore
   private polls = new Map<
     string,
     { attempt: string; approvalsAt?: number; stepAt?: number; stepId?: string }
@@ -111,10 +116,11 @@ export class RealProtocolDriver implements MuseDriver {
     readonly db: Store,
     readonly proxyPrefs: ProxyPreferences,
     dir: string,
-    opts?: { bridge?: BridgeTransport; browser?: BrowserLoginManager },
+    opts?: { bridge?: BridgeTransport; browser?: BrowserLoginManager; uploads?: UploadStore },
   ) {
     this.bridge = opts?.bridge ?? new BridgePool()
     this.browser = opts?.browser ?? new BrowserLoginManager(dir)
+    this.uploads = opts?.uploads
   }
 
   capabilities() {
@@ -465,7 +471,19 @@ export class RealProtocolDriver implements MuseDriver {
     })
   }
 
+  private chatAttachments(ids?: string[]) {
+    if (!ids?.length) return { params: {}, timeoutMs: 25_000 }
+    if (!this.uploads) throw new BridgeError('UPLOAD_UNAVAILABLE', '附件存储未配置', true)
+    const attachments = this.uploads
+      .resolveMany(ids)
+      .map(({ localPath, filename, mimeType, kind, size }) => ({ localPath, filename, mimeType, kind, size }))
+    const bytes = attachments.reduce((total, item) => total + item.size, 0)
+    const timeoutMs = Math.min(180_000, 30_000 + Math.ceil(bytes / (512 * 1024)) * 4000)
+    return { params: { attachments }, timeoutMs }
+  }
+
   private async prepareDispatch(request: DispatchRequest) {
+    const upload = this.chatAttachments(request.attachments?.map((a) => a.id))
     const { cookies, proxyUrl, row } = await this.getCredentials(request.accountId)
     const digest = sha256(request.instruction)
     const generation =
@@ -531,14 +549,14 @@ export class RealProtocolDriver implements MuseDriver {
       )
     }, true)
 
-    return { cookies, proxyUrl, sessionId, baselineSeq, nodeId: row.nodeId }
+    return { cookies, proxyUrl, sessionId, baselineSeq, nodeId: row.nodeId, upload }
   }
 
   private async sendOnce(
     request: DispatchRequest,
-    prepared: { cookies: string; proxyUrl: string; sessionId: string; baselineSeq: number; nodeId: string },
+    prepared: Awaited<ReturnType<RealProtocolDriver['prepareDispatch']>>,
   ): Promise<DispatchReceipt> {
-    const { cookies, proxyUrl, sessionId, baselineSeq, nodeId } = prepared
+    const { cookies, proxyUrl, sessionId, baselineSeq, nodeId, upload } = prepared
     // 4. Strictly single-shot chat.send (ZERO automatic retry)
     await this.bridge.call<{ sent: boolean }>(
       proxyUrl,
@@ -549,8 +567,9 @@ export class RealProtocolDriver implements MuseDriver {
         sessionId,
         text: request.instruction,
         nodeId,
+        ...upload.params,
       },
-      25_000,
+      upload.timeoutMs,
     )
 
     // 5. Verify delivery evidence in dedicated side-chat history
@@ -561,7 +580,12 @@ export class RealProtocolDriver implements MuseDriver {
         { accountId: request.accountId, cookies, sessionId, limit: 15 },
         15_000,
       )
-      const userEcho = this.findMatchingUserEcho(hist.events, baselineSeq, request.instruction)
+      const userEcho = this.findMatchingUserEcho(
+        hist.events,
+        baselineSeq,
+        request.instruction,
+        !!request.attachments?.length,
+      )
       if (userEcho) {
         const acceptedAt = now()
         await this.db.write(() => {
@@ -589,14 +613,14 @@ export class RealProtocolDriver implements MuseDriver {
     events: BridgeHistoryEvent[],
     baselineSeq: number,
     instruction: string,
+    sentAttachments: boolean,
   ): BridgeHistoryEvent | undefined {
     const trimmed = instruction.trim()
-    return events.find(
-      (e) =>
-        e.seq > baselineSeq &&
-        (e.eventName === 'message.user' || e.role === 'user') &&
-        (e.text.trim() === trimmed || !trimmed),
-    )
+    return events.find((e) => {
+      if (!(e.seq > baselineSeq) || (e.eventName !== 'message.user' && e.role !== 'user')) return false
+      if (trimmed && e.text?.trim() === trimmed) return true
+      return (sentAttachments || !trimmed) && Boolean(e.files?.length || e.uploads?.length || e.hasUploads)
+    })
   }
 
   async *subscribe(_accountId: string, signal: AbortSignal): AsyncIterable<MuseEvent> {
@@ -613,9 +637,9 @@ export class RealProtocolDriver implements MuseDriver {
 
     // Find latest active / delivery_uncertain attempt for this account
     const active = this.db.one<
-      ProtocolAttemptRow & { taskExecution: string; instruction: string }
+      ProtocolAttemptRow & { taskExecution: string; instruction: string; batchId: string }
     >(
-      `SELECT p.*, t.execution AS taskExecution, t.instruction AS instruction
+      `SELECT p.*, t.execution AS taskExecution, t.instruction AS instruction, t.batchId
        FROM protocol_attempts p
        JOIN tasks t ON t.id = p.taskId
        WHERE p.accountId = ?
@@ -656,7 +680,11 @@ export class RealProtocolDriver implements MuseDriver {
 
     // 1. Positive delivery evidence for send_armed attempts
     if (active.state === 'send_armed') {
-      const userEcho = this.findMatchingUserEcho(hist.events, baselineSeq, active.instruction)
+      const sentAttachments = this.uploads && this.db.one(
+        'SELECT 1 FROM batch_attachments WHERE batchId=? LIMIT 1',
+        active.batchId,
+      )
+      const userEcho = this.findMatchingUserEcho(hist.events, baselineSeq, active.instruction, !!sentAttachments)
       if (userEcho) {
         const acceptedAt = now()
         receipts[active.idempotencyKey] = {
@@ -851,11 +879,15 @@ export class RealProtocolDriver implements MuseDriver {
     )
   }
 
-  async sendDirectChat(
+  sendDirectChat(accountId: string, text: string, sessionId?: string) {
+    return this.sendChatMessage(accountId, { text, sessionId })
+  }
+
+  async sendChatMessage(
     accountId: string,
-    text: string,
-    sessionId?: string,
+    { text, sessionId, attachmentIds }: ProtocolSendChat,
   ): Promise<{ sent: boolean; sessionId: string | null }> {
+    const upload = this.chatAttachments(attachmentIds)
     const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const res = await this.bridge.call<{ sent: boolean; sessionId?: string | null }>(
       proxyUrl,
@@ -865,9 +897,10 @@ export class RealProtocolDriver implements MuseDriver {
         cookies,
         text,
         nodeId: row.nodeId,
+        ...upload.params,
         ...(sessionId ? { sessionId } : {}),
       },
-      25_000,
+      upload.timeoutMs,
     )
     return { sent: Boolean(res.sent), sessionId: res.sessionId ?? sessionId ?? null }
   }

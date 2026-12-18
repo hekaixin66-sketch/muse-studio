@@ -10,11 +10,13 @@ import type {
   PreviewRequest,
   SyncResult,
   Task,
+  UploadedAttachment,
 } from '@muse/shared'
 import { eventBase, now } from '../drivers/mock.js'
 import { BridgeError, isTransientBridgeError } from '../drivers/muse/bridge.js'
 import type { Journal } from './events.js'
 import type { Registry } from './registry.js'
+import type { UploadStore } from './uploads.js'
 
 const CONFIRM_TTL_MS = 15 * 60_000
 
@@ -50,6 +52,7 @@ export class Dispatcher {
     readonly journal: Journal,
     readonly registry: Registry,
     private jitter = 350,
+    private readonly uploads?: UploadStore,
   ) {}
   get db() {
     return this.journal.store
@@ -60,11 +63,37 @@ export class Dispatcher {
       batchId,
     )
   }
-  private hydrate(row: BatchRow, assignments: BatchAssignment[], conf?: Pick<ConfirmRow, 'strategy' | 'driver'>): BatchPreview {
+  private loadAttachments(batchId?: string, requireAll = false) {
+    const byBatch = new Map<string, UploadedAttachment[]>()
+    if (!this.uploads) return byBatch
+    const rows = this.db.all<{ batchId: string } & UploadedAttachment>(
+      `SELECT ba.batchId, u.id, u.filename, u.mimeType, u.size, u.kind, u.createdAt
+       FROM batch_attachments ba LEFT JOIN uploads u ON u.id=ba.uploadId
+       ${batchId ? 'WHERE ba.batchId=?' : ''} ORDER BY ba.batchId, ba.ord`,
+      ...(batchId ? [batchId] : []),
+    )
+    for (const { batchId: id, ...item } of rows) {
+      if (!item.id) {
+        if (requireAll) throw new BridgeError('UPLOAD_MISSING', '批次附件已删除，请重新上传并预览', true)
+        continue
+      }
+      const list = byBatch.get(id) ?? []
+      list.push(item)
+      byBatch.set(id, list)
+    }
+    return byBatch
+  }
+  private hydrate(
+    row: BatchRow,
+    assignments: BatchAssignment[],
+    attachments?: UploadedAttachment[],
+    conf?: Pick<ConfirmRow, 'strategy' | 'driver'>,
+  ): BatchPreview {
     return {
       ...row,
       targets: JSON.parse(row.targets),
       ...(assignments.length ? { assignments } : {}),
+      ...(attachments?.length ? { attachments } : {}),
       ...(conf?.strategy ? { strategy: conf.strategy } : {}),
       ...(conf?.driver ? { driver: conf.driver } : {}),
     }
@@ -86,7 +115,10 @@ export class Dispatcher {
     )) {
       confByBatch.set(c.batchId, c)
     }
-    return rows.map((b) => this.hydrate(b, assignmentsByBatch.get(b.id) ?? [], confByBatch.get(b.id)))
+    const attachments = this.loadAttachments()
+    return rows.map((b) =>
+      this.hydrate(b, assignmentsByBatch.get(b.id) ?? [], attachments.get(b.id), confByBatch.get(b.id)),
+    )
   }
   batch(id: string) {
     const row = this.db.one<BatchRow>('SELECT * FROM batches WHERE id=?', id)
@@ -95,7 +127,7 @@ export class Dispatcher {
       'SELECT strategy, driver FROM batch_confirmations WHERE batchId=?',
       id,
     )
-    return this.hydrate(row, this.loadAssignments(id), conf)
+    return this.hydrate(row, this.loadAssignments(id), this.loadAttachments(id).get(id), conf)
   }
   private taskLoadByAccount(): Map<string, number> {
     const since = new Date(Date.now() - 86_400_000).toISOString()
@@ -112,6 +144,10 @@ export class Dispatcher {
     const includeConfirmToken = opts?.includeConfirmToken ?? true
     const routePrefix = opts?.routePrefix ?? ''
     return this.db.write(() => {
+      const ids = [...new Set(input.attachmentIds)]
+      if (ids.length > 6) throw new Error('最多添加 6 个附件')
+      if (ids.length && !this.uploads) throw new Error('附件存储未配置')
+      const attachments = this.uploads?.resolveMany(ids).map(({ localPath, ...item }) => item)
       const strategy = input.strategy ?? (input.items?.length ? 'shard' : input.limit ? 'least_busy' : 'broadcast')
       if (strategy === 'shard' && !input.items?.length) {
         throw new Error('分片模式至少需要 1 个分片项')
@@ -202,6 +238,7 @@ export class Dispatcher {
         instruction: input.instruction,
         targets,
         ...(assignments ? { assignments } : {}),
+        ...(attachments?.length ? { attachments } : {}),
         strategy,
         driver: batchDriver,
         ...(exposeToken ? { confirmToken } : {}),
@@ -226,6 +263,9 @@ export class Dispatcher {
         batchDriver,
         expiresAt,
       )
+      ids.forEach((uploadId, ord) => {
+        this.db.run('INSERT INTO batch_attachments(batchId,uploadId,ord) VALUES(?,?,?)', batch.id, uploadId, ord)
+      })
       if (assignments) {
         for (const a of assignments) {
           this.db.run(
@@ -434,11 +474,13 @@ export class Dispatcher {
     }, true)
     let receipt: DispatchReceipt
     try {
+      const attachments = this.loadAttachments(task.batchId, true).get(task.batchId)
       receipt = await this.registry.drivers[account.driver].dispatch({
         accountId: task.accountId,
         taskId: task.id,
         instruction: task.instruction,
         idempotencyKey: key,
+        ...(attachments ? { attachments } : {}),
       })
     } catch (error) {
       await this.db.write(() => {

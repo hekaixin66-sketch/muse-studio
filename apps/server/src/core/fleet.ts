@@ -13,6 +13,7 @@ import type {
   DispatchSubmitResponse,
   DurableEvent,
   ImportMuseCookie,
+  ProtocolSendChat,
   SyncCursor,
   SystemCapabilities,
   Task,
@@ -36,6 +37,7 @@ import { Hub, Journal } from './events.js'
 import { Registry } from './registry.js'
 import { backoff, GapDetector } from './recovery.js'
 import { Scheduler } from './scheduler.js'
+import { UploadStore } from './uploads.js'
 
 export type Options = {
   dir: string
@@ -50,6 +52,7 @@ export type Options = {
 }
 export class Fleet {
   readonly db: Store
+  readonly uploads: UploadStore
   readonly prefs: Preferences
   readonly proxyPrefs: ProxyPreferences
   readonly mock: MockDriver
@@ -78,11 +81,13 @@ export class Fleet {
     const { dir, vault = new LocalVault(join(dir, 'vault')) } = options
     this.connectorTimeoutMs = options.connectorTimeoutMs ?? 120_000
     this.db = new Store(join(dir, 'fleet.db'))
+    this.uploads = new UploadStore(this.db, dir)
     this.prefs = new Preferences(join(dir, 'settings.json'), vault)
     this.proxyPrefs = new ProxyPreferences(dir, vault)
     this.mock = options.mock ?? new MockDriver(dir)
     this.protocol = new RealProtocolDriver(vault, this.db, this.proxyPrefs, dir, {
       bridge: options.bridge,
+      uploads: this.uploads,
     })
     this.connector = new ConnectorDriver(vault, this.db, options.connectorLeaseMs ?? 60_000)
     this.registry = new Registry(this.db, {
@@ -92,7 +97,7 @@ export class Fleet {
     })
     this.hub = new Hub(() => this.accounts())
     this.journal = new Journal(this.db, this.hub)
-    this.dispatch = new Dispatcher(this.journal, this.registry, options.jitter)
+    this.dispatch = new Dispatcher(this.journal, this.registry, options.jitter, this.uploads)
     this.activity = new ActivityEngine(this.db, () => this.prefs.value.timezone)
     this.scheduler = new Scheduler(this.db, () => this.prefs.value.timezone, {
       dailyDigest: async () => {
@@ -292,11 +297,14 @@ export class Fleet {
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     return this.protocol.getChatHistory(id, sessionId, limit)
   }
-  async protocolSendChat(id: string, text: string, sessionId?: string) {
+  protocolSendChat(id: string, text: string, sessionId?: string) {
+    return this.sendProtocolChat(id, { text, sessionId })
+  }
+  async sendProtocolChat(id: string, input: ProtocolSendChat) {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     if (a.connection === 'auth_required') throw new Error('该账号需要重新登录后才能发送消息')
-    return this.protocol.sendDirectChat(id, text, sessionId)
+    return this.protocol.sendChatMessage(id, input)
   }
   async protocolCancelChat(id: string, sessionId?: string) {
     const a = this.registry.get(id)

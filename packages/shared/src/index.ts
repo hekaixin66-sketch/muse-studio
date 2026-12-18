@@ -48,11 +48,29 @@ export const State = z.object({
 export type State = z.infer<typeof State>
 export const Account = CreateAccount.merge(State).extend({ capabilities: DriverCapabilities })
 export type Account = z.infer<typeof Account>
+export const AttachmentKind = z.enum(['image', 'video', 'audio', 'file'])
+export type AttachmentKind = z.infer<typeof AttachmentKind>
+export const UploadedAttachment = z.object({
+  id,
+  filename: z.string().trim().min(1).max(200),
+  mimeType: z.string().trim().min(1).max(160),
+  size: count,
+  kind: AttachmentKind,
+  createdAt: stamp,
+})
+export type UploadedAttachment = z.infer<typeof UploadedAttachment>
+export const UploadJsonRequest = z.object({
+  filename: z.string().trim().min(1).max(200),
+  mimeType: z.string().trim().max(160).optional(),
+  dataBase64: z.string().min(1),
+})
+export type UploadJsonRequest = z.infer<typeof UploadJsonRequest>
 export const DispatchRequest = z.object({
   accountId: id,
   taskId: id,
   instruction: z.string(),
   idempotencyKey: id,
+  attachments: z.array(UploadedAttachment).max(6).optional(),
 })
 export type DispatchRequest = z.infer<typeof DispatchRequest>
 export const DispatchReceipt = z.object({
@@ -130,6 +148,7 @@ export const PreviewRequest = z.object({
   strategy: DispatchStrategy.optional(),
   items: z.array(z.string().trim().min(1).max(500)).min(1).max(500).optional(),
   limit: z.number().int().min(1).max(500).optional(),
+  attachmentIds: z.array(id).max(6).optional(),
 })
 export type PreviewRequest = z.infer<typeof PreviewRequest>
 export const BatchAssignment = z.object({ accountId: id, instruction: z.string() })
@@ -139,6 +158,7 @@ export const BatchPreview = z.object({
   instruction: z.string(),
   targets: z.array(id),
   assignments: z.array(BatchAssignment).optional(),
+  attachments: z.array(UploadedAttachment).optional(),
   strategy: DispatchStrategy.optional(),
   driver: DriverKind.optional(),
   confirmToken: z.string().optional(),
@@ -577,10 +597,15 @@ export const ProtocolBrowserTask = z.object({
 })
 export type ProtocolBrowserTask = z.infer<typeof ProtocolBrowserTask>
 
-export const ProtocolSendChat = z.object({
-  text: z.string().trim().min(1).max(8000),
-  sessionId: z.string().trim().max(128).optional(),
-})
+export const ProtocolSendChat = z
+  .object({
+    text: z.string().trim().max(8000).default(''),
+    sessionId: z.string().trim().max(128).optional(),
+    attachmentIds: z.array(id).max(6).optional(),
+  })
+  .refine((v) => v.text.length > 0 || (v.attachmentIds?.length ?? 0) > 0, {
+    message: '请输入消息内容或至少添加一个附件',
+  })
 export type ProtocolSendChat = z.infer<typeof ProtocolSendChat>
 
 export const ProtocolCancelChat = z.object({

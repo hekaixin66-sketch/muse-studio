@@ -24,6 +24,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from typing import Any
 
 # Force UTF-8 on Windows stdio
@@ -39,6 +40,7 @@ _HATCH_MARKER_RE = re.compile(r"\[\[?hatch_[a-zA-Z0-9_.:-]+\]?\]")
 
 _STDOUT_LOCK = threading.Lock()
 _POOL_LOCK = threading.Lock()
+_OPEN_LOCKS = weakref.WeakValueDictionary()
 _GW_POOL: dict[tuple[str, str], tuple[threading.Lock, Any, float]] = {}
 
 
@@ -101,10 +103,18 @@ def _acquire_gateway(account_id: str, cookies: str, use_pool: bool = True) -> tu
     if not use_pool:
         return threading.Lock(), _open_gateway(cookies), key
 
+    # Waiters keep the lock alive. Unrelated accounts can open gateways concurrently.
+    with _POOL_LOCK:
+        opening = _OPEN_LOCKS.setdefault(key, threading.Lock())
+    with opening:
+        return _get_or_open_gateway(key, cookies)
+
+
+def _get_or_open_gateway(key: tuple[str, str], cookies: str) -> tuple[threading.Lock, Any, tuple[str, str]]:
     now = time.time()
     with _POOL_LOCK:
         # Evict any older credential entries for the same accountId
-        stale_keys = [k for k in _GW_POOL if k[0] == account_id and k != key]
+        stale_keys = [k for k in _GW_POOL if k[0] == key[0] and k != key]
         for sk in stale_keys:
             old = _GW_POOL.pop(sk, None)
             if old is not None:
@@ -126,12 +136,14 @@ def _acquire_gateway(account_id: str, cookies: str, use_pool: bool = True) -> tu
     return lock, gw, key
 
 
-def _evict_gateway(key: tuple[str, str]) -> None:
+def _evict_gateway(key: tuple[str, str], gw: Any) -> None:
     with _POOL_LOCK:
-        entry = _GW_POOL.pop(key, None)
-    if entry is not None:
-        with contextlib.suppress(Exception):
-            entry[1].close()
+        entry = _GW_POOL.get(key)
+        if entry is None or entry[1] is not gw:
+            return
+        del _GW_POOL[key]
+    with contextlib.suppress(Exception):
+        gw.close()
 
 
 def _close_account(account_id: str) -> int:
@@ -641,7 +653,7 @@ def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"unknown method: {method}")
     except Exception:
         if use_pool:
-            _evict_gateway(key)
+            _evict_gateway(key, gw)
         raise
     finally:
         if not use_pool:
@@ -664,7 +676,13 @@ def _dispatch_line(line: str) -> None:
 
 
 def main() -> int:
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=12, thread_name_prefix="muse-rpc")
+    try:
+        workers = int(os.environ.get("MUSE_BRIDGE_WORKERS", "24"))
+    except ValueError:
+        workers = 24
+    pool = concurrent.futures.ThreadPoolExecutor(
+        max_workers=max(4, min(64, workers)), thread_name_prefix="muse-rpc"
+    )
     try:
         for raw_line in sys.stdin:
             line = raw_line.strip()

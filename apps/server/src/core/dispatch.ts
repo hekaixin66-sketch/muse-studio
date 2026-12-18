@@ -12,6 +12,7 @@ import type {
   Task,
 } from '@muse/shared'
 import { eventBase, now } from '../drivers/mock.js'
+import { BridgeError, isTransientBridgeError } from '../drivers/muse/bridge.js'
 import type { Journal } from './events.js'
 import type { Registry } from './registry.js'
 
@@ -431,17 +432,51 @@ export class Dispatcher {
       })
       return key
     }, true)
+    let receipt: DispatchReceipt
     try {
-      const receipt = await this.registry.drivers[account.driver].dispatch({
+      receipt = await this.registry.drivers[account.driver].dispatch({
         accountId: task.accountId,
         taskId: task.id,
         instruction: task.instruction,
         idempotencyKey: key,
       })
-      await this.db.write(() => this.accepted(task, receipt), true)
-    } catch {
-      await this.db.write(() => this.uncertain(task), true)
+    } catch (error) {
+      await this.db.write(() => {
+        if (
+          account.driver !== 'protocol' ||
+          !(error instanceof BridgeError) ||
+          error.preSend !== true ||
+          error.code === 'DELIVERY_UNCONFIRMED'
+        ) {
+          this.uncertain(task)
+          return
+        }
+        const { attempts } = this.db.one<{ attempts: number }>(
+          "UPDATE dispatch_attempts SET status='absent' WHERE taskId=? RETURNING attempts",
+          task.id,
+        )!
+        if (error.code === 'AUTH_EXPIRED') {
+          this.journal.append({
+            ...eventBase(task.accountId),
+            kind: 'connection',
+            connection: 'auth_required',
+            freshness: 'stale',
+          })
+        }
+        const retry = isTransientBridgeError(error) && attempts <= 3
+        this.journal.append({
+          ...eventBase(task.accountId),
+          kind: 'execution',
+          taskId: task.id,
+          execution: retry ? 'queued' : 'failed',
+          step: retry ? `投递前连接失败，重试 ${attempts}/3` : `投递准备失败（${error.code}）`,
+        })
+      }, true)
+      return
     }
+    await this.db
+      .write(() => this.accepted(task, receipt), true)
+      .catch(() => this.db.write(() => this.uncertain(task), true))
   }
   async idle() {
     while (this.running.size) await Promise.all(this.running)

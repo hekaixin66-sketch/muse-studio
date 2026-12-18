@@ -9,10 +9,18 @@ export class BridgeError extends Error {
   constructor(
     readonly code: string,
     message: string,
+    readonly preSend = false,
   ) {
     super(message)
     this.name = 'BridgeError'
   }
+}
+
+export function isTransientBridgeError(error: unknown): boolean {
+  return (
+    error instanceof BridgeError &&
+    ['VM_UNAVAILABLE', 'RATE_LIMITED', 'TIMEOUT', 'NETWORK_ERROR'].includes(error.code)
+  )
 }
 
 export interface BridgeTransport {
@@ -180,6 +188,10 @@ class BucketWorker {
   private closed = false
   lastUsedAt = Date.now()
 
+  get pendingCount() {
+    return this.pending.size
+  }
+
   constructor(
     readonly proxyUrl: string,
     private pythonBin: string,
@@ -230,12 +242,13 @@ class BucketWorker {
 
     const failAll = (code: string, reason: string) => {
       activeWorkers.delete(proc)
+      if (this.proc !== proc) return
       for (const [id, item] of this.pending) {
         clearTimeout(item.timer)
         item.reject(new BridgeError(code, reason))
         this.pending.delete(id)
       }
-      if (this.proc === proc) this.proc = null
+      this.proc = null
     }
 
     proc.stdin.on('error', () => {
@@ -323,6 +336,8 @@ class BucketWorker {
  */
 export class BridgePool implements BridgeTransport {
   private workers = new Map<string, BucketWorker>()
+  // An inherited proxy can change while the previous bucket still has a cached gateway.
+  private accountBuckets = new Map<string, Set<string>>()
   private pythonBin: string
   private scriptPath: string
   private maxBuckets: number
@@ -331,7 +346,27 @@ export class BridgePool implements BridgeTransport {
   constructor(opts?: { pythonBin?: string; scriptPath?: string; maxBuckets?: number }) {
     this.pythonBin = opts?.pythonBin ?? resolvePythonBin()
     this.scriptPath = opts?.scriptPath ?? resolveBridgeScript()
-    this.maxBuckets = opts?.maxBuckets ?? 16
+    const configured = Number(process.env.MUSE_BRIDGE_MAX_BUCKETS?.trim() || 64)
+    this.maxBuckets =
+      opts?.maxBuckets ??
+      (Number.isFinite(configured) ? Math.max(4, Math.min(128, Math.trunc(configured))) : 64)
+  }
+
+  private trimIdle(limit: number) {
+    while (this.workers.size > limit) {
+      let oldest: BucketWorker | undefined
+      for (const worker of this.workers.values()) {
+        if (!worker.pendingCount && (!oldest || worker.lastUsedAt < oldest.lastUsedAt))
+          oldest = worker
+      }
+      if (!oldest) break // All busy. Reclaim overflow when a call settles.
+      this.workers.delete(oldest.proxyUrl)
+      for (const [id, keys] of this.accountBuckets) {
+        keys.delete(oldest.proxyUrl)
+        if (!keys.size) this.accountBuckets.delete(id)
+      }
+      void oldest.close()
+    }
   }
 
   private getWorker(proxyUrl: string): BucketWorker {
@@ -339,22 +374,7 @@ export class BridgePool implements BridgeTransport {
     const key = proxyUrl.trim()
     let worker = this.workers.get(key)
     if (worker) return worker
-    if (this.workers.size >= this.maxBuckets) {
-      // Evict least-recently-used worker bucket (using null sentinel so direct key '' can be evicted too!)
-      let oldestKey: string | null = null
-      let oldestTs = Infinity
-      for (const [k, w] of this.workers) {
-        if (w.lastUsedAt < oldestTs) {
-          oldestTs = w.lastUsedAt
-          oldestKey = k
-        }
-      }
-      if (oldestKey !== null) {
-        const old = this.workers.get(oldestKey)
-        this.workers.delete(oldestKey)
-        void old?.close()
-      }
-    }
+    this.trimIdle(this.maxBuckets - 1)
     worker = new BucketWorker(key, this.pythonBin, this.scriptPath)
     this.workers.set(key, worker)
     return worker
@@ -366,19 +386,37 @@ export class BridgePool implements BridgeTransport {
     params: Record<string, unknown>,
     timeoutMs = 30000,
   ): Promise<T> {
-    return this.getWorker(proxyUrl).call<T>(method, params, timeoutMs)
+    const worker = this.getWorker(proxyUrl)
+    const id = params.accountId
+    if (typeof id === 'string' && method !== 'account.verify' && params.usePool !== false) {
+      const keys = this.accountBuckets.get(id) ?? new Set<string>()
+      keys.add(worker.proxyUrl)
+      this.accountBuckets.set(id, keys)
+    }
+    return worker.call<T>(method, params, timeoutMs).finally(() => this.trimIdle(this.maxBuckets))
   }
 
   async closeAccount(accountId: string): Promise<void> {
+    const keys = this.accountBuckets.get(accountId)
+    if (!keys) return
+    this.accountBuckets.delete(accountId)
     await Promise.all(
-      [...this.workers.values()].map((w) => w.call('account.close', { accountId }, 3000).catch(() => {})),
+      [...keys].map(async (key) => {
+        try {
+          await this.workers.get(key)?.call('account.close', { accountId }, 3000)
+        } catch {
+          // Best effort if the sidecar has already exited.
+        }
+      }),
     )
+    this.trimIdle(this.maxBuckets)
   }
 
   async closeAll(): Promise<void> {
     this.closed = true
     const all = [...this.workers.values()]
     this.workers.clear()
+    this.accountBuckets.clear()
     await Promise.all(all.map((w) => w.close()))
   }
 }

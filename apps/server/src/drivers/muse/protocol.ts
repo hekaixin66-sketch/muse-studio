@@ -100,6 +100,10 @@ interface BridgeApprovalItem {
 export class RealProtocolDriver implements MuseDriver {
   readonly bridge: BridgeTransport
   readonly browser: BrowserLoginManager
+  private polls = new Map<
+    string,
+    { attempt: string; approvalsAt?: number; stepAt?: number; stepId?: string }
+  >()
   private mediaCache = new Map<string, { buffer: Buffer; mime: string; at: number }>()
 
   constructor(
@@ -420,6 +424,7 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async disconnect(accountId: string): Promise<void> {
+    this.polls.delete(accountId)
     await this.bridge.closeAccount(accountId)
   }
 
@@ -446,6 +451,21 @@ export class RealProtocolDriver implements MuseDriver {
       }
     }
 
+    // An already armed attempt above is never safe to retry. Only preparation
+    // of a new send can prove that no instruction was transmitted.
+    const prepared = await this.prepareDispatch(request).catch((error: unknown) => {
+      const code = error instanceof BridgeError ? error.code : 'PREPARATION_FAILED'
+      const message = error instanceof Error ? error.message : '投递准备失败'
+      throw new BridgeError(code, message, code !== 'DELIVERY_UNCONFIRMED')
+    })
+    return this.sendOnce(request, prepared).catch((error: unknown) => {
+      // A transport cannot declare a send safe to repeat once chat.send was invoked.
+      if (error instanceof BridgeError && error.preSend) throw new BridgeError(error.code, error.message)
+      throw error
+    })
+  }
+
+  private async prepareDispatch(request: DispatchRequest) {
     const { cookies, proxyUrl, row } = await this.getCredentials(request.accountId)
     const digest = sha256(request.instruction)
     const generation =
@@ -511,6 +531,14 @@ export class RealProtocolDriver implements MuseDriver {
       )
     }, true)
 
+    return { cookies, proxyUrl, sessionId, baselineSeq, nodeId: row.nodeId }
+  }
+
+  private async sendOnce(
+    request: DispatchRequest,
+    prepared: { cookies: string; proxyUrl: string; sessionId: string; baselineSeq: number; nodeId: string },
+  ): Promise<DispatchReceipt> {
+    const { cookies, proxyUrl, sessionId, baselineSeq, nodeId } = prepared
     // 4. Strictly single-shot chat.send (ZERO automatic retry)
     await this.bridge.call<{ sent: boolean }>(
       proxyUrl,
@@ -520,7 +548,7 @@ export class RealProtocolDriver implements MuseDriver {
         cookies,
         sessionId,
         text: request.instruction,
-        nodeId: row.nodeId,
+        nodeId,
       },
       25_000,
     )
@@ -598,6 +626,7 @@ export class RealProtocolDriver implements MuseDriver {
     )
 
     if (!active || !active.sessionId) {
+      this.polls.delete(accountId)
       // Still probe VM health so stale accounts reconcile cleanly
       await this.bridge.call(proxyUrl, 'vm.health', { accountId, cookies }, 15_000)
       return {
@@ -609,6 +638,11 @@ export class RealProtocolDriver implements MuseDriver {
     }
 
     const sessionId = active.sessionId
+    let poll = this.polls.get(accountId)
+    if (!poll || poll.attempt !== active.idempotencyKey) {
+      poll = { attempt: active.idempotencyKey }
+      this.polls.set(accountId, poll)
+    }
     const baselineSeq = active.baselineSeq ?? 0
     const hist = await this.bridge.call<{ events: BridgeHistoryEvent[]; maxSeq: number }>(
       proxyUrl,
@@ -659,60 +693,68 @@ export class RealProtocolDriver implements MuseDriver {
       }
     }
 
+    // Resolve approvals before completion, since the journal ignores later task events.
+    const taskId = active.taskId
+    const shouldPoll =
+      active.taskExecution === 'waiting_approval' ||
+      poll.approvalsAt === undefined ||
+      Date.now() - poll.approvalsAt >= 15_000
+    let remote: Approval[] | undefined
     if (finalReply) {
+      remote = []
+    } else if (shouldPoll) {
+      poll.approvalsAt = Date.now()
+      try {
+        remote = await this.listApprovals(accountId, taskId, sessionId, proxyUrl, cookies)
+      } catch (error) {
+        // A failed read is not evidence that a pending approval disappeared.
+        if (error instanceof BridgeError && error.code === 'AUTH_EXPIRED') throw error
+      }
+    }
+
+    if (remote) {
+      const pending = this.db.all<Approval>(
+        "SELECT * FROM approvals WHERE accountId=? AND taskId=? AND status='pending'",
+        accountId,
+        taskId,
+      )
+      const localIds = new Set(pending.map((a) => a.id))
+      const remoteIds = new Set(remote.map((a) => a.id))
+      const changes: Approval[] = [
+        ...pending.filter((a) => !remoteIds.has(a.id)).map((a) => ({ ...a, status: 'approved' as const })),
+        ...remote.filter((a) => !localIds.has(a.id)),
+      ]
+      for (const approval of changes) {
+        outEvents.push({
+          id: 'pr_ap_' + sha256(`${accountId}:${approval.id}:${approval.status}`),
+          accountId,
+          taskId,
+          at: now(),
+          kind: 'approval',
+          approval,
+        })
+      }
+    }
+
+    if (finalReply) {
+      this.polls.delete(accountId)
       outEvents.push({
         id: 'pr_done_' + sha256(`${accountId}:${sessionId}:${finalReply.seq}:${finalReply.messageId ?? ''}`),
         accountId,
-        taskId: active.taskId,
+        taskId,
         at: now(),
         kind: 'execution',
         execution: 'completed',
         step: '已完成任务',
         result: finalReply.text,
       })
-    } else if (latestStepText) {
-      outEvents.push({
-        id: 'pr_step_' + sha256(`${accountId}:${sessionId}:${latestStepSeq}:${latestStepText}`),
-        accountId,
-        taskId: active.taskId,
-        at: now(),
-        kind: 'step',
-        step: latestStepText,
-      })
-    }
-
-    // 3. Read-only Sentinel approval sync scoped to this active session
-    try {
-      const apRes = await this.bridge.call<{ approvals: BridgeApprovalItem[] }>(
-        proxyUrl,
-        'approvals.list',
-        { accountId, cookies },
-        15_000,
-      )
-      for (const ap of apRes.approvals ?? []) {
-        if (ap.sessionId && ap.sessionId !== sessionId) continue
-        if (!ap.sessionId) continue
-        const safeId =
-          ap.id.length <= 120 ? ap.id : 'ap_' + sha256(`${accountId}:${ap.id}`).slice(0, 32)
-        outEvents.push({
-          id: 'pr_ap_' + sha256(`${accountId}:${safeId}:pending`),
-          accountId,
-          taskId: active.taskId,
-          at: now(),
-          kind: 'approval',
-          approval: {
-            id: safeId,
-            accountId,
-            taskId: active.taskId,
-            action: ap.action || ap.title || 'Meta Muse 审批',
-            url: 'https://muse.ai/',
-            status: 'pending',
-            createdAt: now(),
-          },
-        })
+    } else if (latestStepText && !outEvents.length && active.taskExecution !== 'waiting_approval') {
+      const id = 'pr_step_' + sha256(`${accountId}:${sessionId}:${latestStepSeq}:${latestStepText}`)
+      if (id !== poll.stepId && (poll.stepAt === undefined || Date.now() - poll.stepAt >= 10_000)) {
+        poll.stepAt = Date.now()
+        poll.stepId = id
+        outEvents.push({ id, accountId, taskId, at: now(), kind: 'step', step: latestStepText })
       }
-    } catch {
-      // Approval poll is best-effort during history reconciliation
     }
 
     const nextPosition = Math.max(cursor?.conversationId === sessionId ? cursor.position : 0, hist.maxSeq)
@@ -736,18 +778,28 @@ export class RealProtocolDriver implements MuseDriver {
       accountId,
     )
     if (!active?.sessionId) return []
+    return this.listApprovals(accountId, active.taskId, active.sessionId, proxyUrl, cookies)
+  }
+
+  private async listApprovals(
+    accountId: string,
+    taskId: string,
+    sessionId: string,
+    proxyUrl: string,
+    cookies: string,
+  ): Promise<Approval[]> {
     const apRes = await this.bridge.call<{ approvals: BridgeApprovalItem[] }>(
       proxyUrl,
       'approvals.list',
       { accountId, cookies },
       15_000,
     )
-    return (apRes.approvals ?? [])
-      .filter((ap) => ap.sessionId === active.sessionId)
+    return apRes.approvals
+      .filter((ap) => ap.sessionId === sessionId)
       .map((ap) => ({
         id: ap.id.length <= 120 ? ap.id : 'ap_' + sha256(`${accountId}:${ap.id}`).slice(0, 32),
         accountId,
-        taskId: active.taskId,
+        taskId,
         action: ap.action || ap.title || 'Meta Muse 审批',
         url: 'https://muse.ai/',
         status: 'pending' as const,
@@ -913,6 +965,7 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async cleanupAccount(accountId: string): Promise<void> {
+    this.polls.delete(accountId)
     await this.browser.removeProfile(accountId)
     await this.bridge.closeAccount(accountId)
     await this.vault.delete(museCookieVaultKey(accountId)).catch(() => {})

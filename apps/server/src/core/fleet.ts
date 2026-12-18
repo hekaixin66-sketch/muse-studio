@@ -21,7 +21,12 @@ import type { z } from 'zod'
 import { Store } from '../db/store.js'
 import { MockDriver, eventBase, now } from '../drivers/mock.js'
 import { ConnectorDriver } from '../drivers/adapters.js'
-import { BridgeError, detectPythonRuntime, type BridgeTransport } from '../drivers/muse/bridge.js'
+import {
+  BridgeError,
+  detectPythonRuntime,
+  isTransientBridgeError,
+  type BridgeTransport,
+} from '../drivers/muse/bridge.js'
 import { RealProtocolDriver } from '../drivers/muse/protocol.js'
 import { ProxyPreferences } from '../drivers/muse/proxy.js'
 import { LocalVault, Preferences, type Vault } from '../vault/index.js'
@@ -62,6 +67,9 @@ export class Fleet {
   private beats = new Map<string, string>()
   private connectorSeen = new Map<string, number>()
   private syncing = new Set<string>()
+  private protocolFailures = new Map<string, number>()
+  private protocolSlots = 12
+  private protocolWaiters: Array<() => void> = []
   private gap = new GapDetector()
   private closed = false
   private tickCount = 0
@@ -91,7 +99,7 @@ export class Fleet {
         const res = await this.activity.rebuild()
         const done = res.items.reduce((n, i) => n + i.completed, 0)
         const anom = res.items.filter((i) => i.anomalies.length).length
-        this.hub.emit({ type: 'refresh', resource: 'daily' })
+        this.hub.daily()
         return `${res.date} 日报已归档：完成 ${done} 项，异常 ${anom} 个账号`
       },
       healthCheck: async () => {
@@ -148,12 +156,7 @@ export class Fleet {
       const id = account.accountId
       if (account.driver === 'protocol' && account.connection !== 'auth_required') {
         if (this.options.background !== false && (await this.protocol.hasAuthorizedSession(id))) {
-          const delay = protocolIndex++ * 400
-          const timer = setTimeout(() => {
-            this.timers.delete(timer)
-            if (!this.closed) void this.connectProtocol(id).catch(() => {})
-          }, delay)
-          this.timers.add(timer)
+          this.retry(id, 0, protocolIndex++ * 400, true)
         }
         continue
       }
@@ -225,14 +228,18 @@ export class Fleet {
       return this.registry.get(id)
     }, true)
   }
-  async reauth(id: string) {
-    const a = this.registry.get(id)
+  private cancelRetry(id: string) {
+    this.protocolFailures.delete(id)
     const pendingRetry = this.retryTimers.get(id)
     if (pendingRetry) {
       clearTimeout(pendingRetry)
       this.timers.delete(pendingRetry)
       this.retryTimers.delete(id)
     }
+  }
+  async reauth(id: string) {
+    const a = this.registry.get(id)
+    this.cancelRetry(id)
     this.subscriptions.get(id)?.abort()
     this.connectorSeen.delete(id)
     if (a.driver === 'connector') {
@@ -255,16 +262,11 @@ export class Fleet {
     try {
       await this.protocol.connect(id)
       await this.reconcile(id, true)
-      await this.journal.ingest({
-        ...eventBase(id),
-        kind: 'connection',
-        connection: 'online',
-        freshness: 'reconciled',
-      })
-      this.dispatch.pump()
+      this.cancelRetry(id)
       return this.registry.get(id)
     } catch (err) {
       if (err instanceof BridgeError && err.code === 'AUTH_EXPIRED') {
+        this.cancelRetry(id)
         await this.journal.ingest({
           ...eventBase(id),
           kind: 'connection',
@@ -375,6 +377,7 @@ export class Fleet {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     const info = await this.protocol.importCookie(id, input, 'manual')
+    this.cancelRetry(id)
     await this.journal.ingest({
       ...eventBase(id),
       kind: 'connection',
@@ -442,6 +445,7 @@ export class Fleet {
     const eff = await this.proxyPrefs.resolveEffective(info.proxyMode, id)
     return this.protocol.browser.startLogin(id, browser, eff.proxyUrl, async (cookie, expiresAt) => {
       await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
+      this.cancelRetry(id)
       await this.journal.ingest({
         ...eventBase(id),
         kind: 'connection',
@@ -470,6 +474,7 @@ export class Fleet {
       eff.proxyUrl,
       async (cookie, expiresAt) => {
         await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
+        this.cancelRetry(id)
       },
     )
     if (refreshRes.status !== 'refreshed') {
@@ -542,12 +547,7 @@ export class Fleet {
     if (['running', 'dispatching', 'queued', 'waiting_approval', 'delivery_uncertain'].includes(a.execution)) {
       throw new Error('账号存在进行中、待审批或待核查任务，无法删除')
     }
-    const pendingRetry = this.retryTimers.get(id)
-    if (pendingRetry) {
-      clearTimeout(pendingRetry)
-      this.timers.delete(pendingRetry)
-      this.retryTimers.delete(id)
-    }
+    this.cancelRetry(id)
     this.subscriptions.get(id)?.abort()
     this.subscriptions.delete(id)
     this.beats.delete(id)
@@ -667,7 +667,17 @@ export class Fleet {
       throw new Error('Connector 令牌无效')
     const seenAt = Date.now()
     this.connectorSeen.set(id, seenAt)
-    const next = await this.connector.pullNext(id)
+    // pullNext starts an urgent lease transaction even when the outbox is empty.
+    // A positive read still goes through its atomic lease/reclaim check.
+    const available = this.db.one(
+      `SELECT 1 FROM connector_outbox WHERE accountId=? AND
+       (state='available' OR (state='leased' AND leaseExpiresAt<=?)) LIMIT 1`,
+      id,
+      new Date(seenAt).toISOString(),
+    )
+    const next = available ? await this.connector.pullNext(id) : null
+    if (!next && a.connection === 'online' && a.syncedAt && seenAt - Date.parse(a.syncedAt) < 10_000)
+      return { task: null }
     // Avoid WAL/SSE event storm on idle polls: only write a durable connection event on state change!
     await this.db.write(() => {
       if (a.connection !== 'online') {
@@ -747,10 +757,25 @@ export class Fleet {
   async reconcile(id: string, recovering = false) {
     if (this.closed || this.syncing.has(id)) return
     this.syncing.add(id)
+    let hasProtocolSlot = false
     try {
-      const account = this.registry.get(id)
-      if (account.connection === 'auth_required' || (!recovering && account.connection !== 'online'))
-        return
+      let account = this.registry.get(id)
+      if (!recovering && account.connection !== 'online') return
+      if (account.driver === 'protocol') {
+        // Queue at most one job per account across overlapping ticks and reconnects.
+        const queued = this.protocolSlots === 0
+        if (!queued) this.protocolSlots--
+        else await new Promise<void>((resolve) => this.protocolWaiters.push(resolve))
+        hasProtocolSlot = true
+        if (this.closed) return
+        if (queued) {
+          // Recheck eligibility after waiting for other accounts to finish.
+          const current = this.registry.get(id)
+          if (!recovering && current.connection !== 'online') return
+          if (current.connection === 'auth_required' && account.connection !== 'auth_required') return
+          account = current
+        }
+      } else if (account.connection === 'auth_required') return
       const driver = this.registry.drivers[account.driver]
       if (!driver.capabilities().historyReconciliation) return
       let convId = 'main'
@@ -768,7 +793,10 @@ export class Fleet {
       try {
         page = await driver.reconcile(id, cursor)
       } catch (err) {
-        if (account.driver === 'protocol' && err instanceof BridgeError && err.code === 'AUTH_EXPIRED') {
+        // connectProtocol owns auth and retry handling during recovery.
+        if (this.closed || account.driver !== 'protocol' || recovering) throw err
+        if (err instanceof BridgeError && err.code === 'AUTH_EXPIRED') {
+          this.cancelRetry(id)
           await this.journal.ingest({
             ...eventBase(id),
             kind: 'connection',
@@ -777,9 +805,23 @@ export class Fleet {
           })
           return
         }
+        if (isTransientBridgeError(err)) {
+          const failures = (this.protocolFailures.get(id) ?? 0) + 1
+          this.protocolFailures.set(id, failures)
+          if (failures >= 3 && this.registry.get(id).connection === 'online') {
+            await this.journal.ingest({
+              ...eventBase(id),
+              kind: 'connection',
+              connection: 'unavailable',
+              freshness: 'stale',
+            })
+            if (this.options.background !== false) this.retry(id, 0, 0)
+          }
+        }
         throw err
       }
       if (this.closed) return
+      if (account.driver === 'protocol') this.protocolFailures.delete(id)
       if (
         !recovering &&
         !page.events.length &&
@@ -787,8 +829,15 @@ export class Fleet {
         cursor?.conversationId === page.cursor.conversationId &&
         cursor?.position === page.cursor.position &&
         account.execution !== 'delivery_uncertain'
-      )
+      ) {
+        if (account.driver === 'protocol') {
+          await this.db.write(() => {
+            this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+            this.db.afterCommit(this.hub.snapshot)
+          })
+        }
         return
+      }
       await this.db.write(
         () => {
           this.dispatch.reconcile(id, page)
@@ -814,9 +863,14 @@ export class Fleet {
       this.dispatch.pump()
     } finally {
       this.syncing.delete(id)
+      if (hasProtocolSlot) {
+        const next = this.protocolWaiters.shift()
+        if (next) next()
+        else this.protocolSlots++
+      }
     }
   }
-  private retry(id: string, attempt: number, delay: number) {
+  private retry(id: string, attempt: number, delay: number, startup = false) {
     if (this.closed) return
     const prev = this.retryTimers.get(id)
     if (prev) {
@@ -831,14 +885,19 @@ export class Fleet {
         try {
           const account = this.registry.get(id)
           if (account.connection === 'auth_required') return
+          if (account.driver === 'protocol') {
+            if (account.connection !== 'online') await this.connectProtocol(id)
+            return
+          }
           await this.listen(account)
           await this.reconcile(id, true)
         } catch (err) {
           if (err instanceof Error && err.message === '账号不存在') return
-          if (!this.closed) this.retry(id, attempt + 1, 0)
+          if (err instanceof BridgeError && err.code === 'AUTH_EXPIRED') return
+          if (!startup || attempt < 4) this.retry(id, attempt + 1, 0, startup)
         }
       },
-      delay + backoff(attempt),
+      delay + (startup && attempt === 0 ? 0 : backoff(attempt)),
     )
     this.timers.add(timer)
     this.retryTimers.set(id, timer)
@@ -858,7 +917,8 @@ export class Fleet {
   }
   tick(time = Date.now()) {
     const sleep = this.gap.tick(time)
-    const fleet = this.registry.list().filter((a) => a.driver === 'mock' && a.connection === 'online')
+    const online = this.registry.list().filter((a) => a.connection === 'online')
+    const fleet = online.filter((a) => a.driver === 'mock')
     this.tickCount++
     for (const [index, a] of fleet.entries()) {
       if (sleep) void this.reconnect(a.accountId, index * 120)
@@ -876,9 +936,7 @@ export class Fleet {
       }
     }
     // Protocol account reconciliation: active tasks poll every tick (5s); idle accounts probe staggered every ~60s
-    const protocolAccounts = this.registry
-      .list()
-      .filter((a) => a.driver === 'protocol' && a.connection === 'online')
+    const protocolAccounts = online.filter((a) => a.driver === 'protocol')
     for (const [index, a] of protocolAccounts.entries()) {
       const busy = ['running', 'waiting_approval', 'delivery_uncertain'].includes(a.execution)
       if (sleep || busy || this.tickCount % 12 === index % 12) {
@@ -886,8 +944,8 @@ export class Fleet {
       }
     }
     // Connector timeout watchdog: mark silent connector accounts stale/unavailable
-    for (const a of this.registry.list()) {
-      if (a.driver !== 'connector' || a.connection !== 'online') continue
+    for (const a of online) {
+      if (a.driver !== 'connector') continue
       const lastMs =
         this.connectorSeen.get(a.accountId) ?? (a.syncedAt ? Date.parse(a.syncedAt) : 0)
       if (lastMs > 0 && time - lastMs > this.connectorTimeoutMs) {

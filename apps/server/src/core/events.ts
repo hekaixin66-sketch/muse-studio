@@ -47,6 +47,8 @@ export class Hub {
   private listeners = new Set<(e: SSEEvent) => void>()
   private streams = new Map<string, { taskId: string; text: string }>()
   private dirty = new Set<string>()
+  private snapshotTimer?: NodeJS.Timeout
+  private dailyTimer?: NodeJS.Timeout
   private flush = setInterval(() => {
     for (const accountId of this.dirty) {
       const stream = this.streams.get(accountId)
@@ -66,11 +68,21 @@ export class Hub {
     for (const fn of this.listeners) fn(event)
   }
   snapshot = () => {
-    if (this.listeners.size) this.emit({ type: 'snapshot', accounts: this.accounts() })
+    if (!this.listeners.size || this.snapshotTimer) return
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = undefined
+      if (this.listeners.size) this.emit({ type: 'snapshot', accounts: this.accounts() })
+    }, 250)
   }
   batches = () => this.emit({ type: 'refresh', resource: 'batches' })
   approvals = () => this.emit({ type: 'refresh', resource: 'approvals' })
-  daily = () => this.emit({ type: 'refresh', resource: 'daily' })
+  daily = () => {
+    if (!this.listeners.size || this.dailyTimer) return
+    this.dailyTimer = setTimeout(() => {
+      this.dailyTimer = undefined
+      this.emit({ type: 'refresh', resource: 'daily' })
+    }, 1000)
+  }
   delta(event: Extract<MuseEvent, { kind: 'delta' }>) {
     const prior = this.streams.get(event.accountId)
     this.streams.set(event.accountId, {
@@ -84,6 +96,8 @@ export class Hub {
     this.dirty.delete(accountId)
   }
   close() {
+    clearTimeout(this.snapshotTimer)
+    clearTimeout(this.dailyTimer)
     clearInterval(this.flush)
     clearInterval(this.heartbeat)
     this.listeners.clear()
@@ -140,6 +154,17 @@ export class Journal {
             a.status,
             a.createdAt,
           )
+          if (
+            a.status === 'approved' &&
+            db.one(
+              "SELECT 1 FROM approvals WHERE taskId=? AND accountId=? AND status='pending' LIMIT 1",
+              task.id,
+              task.accountId,
+            )
+          ) {
+            next.execution = 'waiting_approval'
+            next.step = '等待 Sentinel 审批'
+          }
           db.afterCommit(this.hub.approvals)
         }
         const result = e.kind === 'execution' ? e.result : undefined
@@ -167,7 +192,7 @@ export class Journal {
       e.accountId,
     )
     db.afterCommit(this.hub.snapshot)
-    db.afterCommit(this.hub.daily)
+    if (e.kind !== 'step') db.afterCommit(this.hub.daily)
   }
   cursor(accountId: string, c: SyncCursor) {
     this.store.run(

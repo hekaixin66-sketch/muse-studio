@@ -11,6 +11,7 @@
 [![Node.js >= 22.17](https://img.shields.io/badge/Node.js-%E2%89%A522.17-101010?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-101010?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Built--in-101010?style=flat-square&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
+[![LINUX DO](https://img.shields.io/badge/LINUX%20DO-%E5%AD%A6AI%E4%B8%8AL%E7%AB%99-101010?style=flat-square)](https://linux.do)
 [![License: MIT](https://img.shields.io/badge/License-MIT-101010?style=flat-square)](LICENSE)
 
 </div>
@@ -145,6 +146,29 @@ muse/
 - **`v0.2.0`（跨平台与账号池增强）**：macOS / Linux 密钥链凭据适配（Keychain / Secret Service）、多代理订阅自动测速与故障转移、批次定时重复调度（Cron）。
 - **`v0.3.0`（多智能体协作编排）**：DAG 多阶段任务流水线（上游 Muse 产出自动作为下游输入）、Webhook 回调通知（飞书 / 钉钉 / Discord / Telegram）、产物全文检索与版本对比。
 - **`v1.0.0`（桌面端与生态）**：Tauri / Electron 轻量化托盘桌面安装包、插件化 Driver SDK、社区分享任务模板市场。
+
+---
+
+## 参考项目与致谢 (References)
+
+本项目在真实 `muse.ai` 协议接入与多账号管理架构设计中参考并受益于以下优秀开源项目，特此致谢：
+
+- **[Mengv0320/muse-hub](https://github.com/Mengv0320/muse-hub)** — 真实 Meta Muse 接入思路、会话交互与多账号连接方案的重要参考项目
+- **[muse-cli](https://pypi.org/project/muse-cli/)** — 提供 `muse.ai` 底层网关协议与会话通信支持
+
+---
+
+## 社区推荐 · 学 AI 上 L 站
+
+> **学 AI，上 L 站！** 欢迎加入 **[LINUX DO (linux.do)](https://linux.do)** —— 真诚、友善、团结、专业，一起探索 AI Agent、开源工具与前沿技术生态。
+
+---
+
+## 合作与联系 (Contact)
+
+如有项目合作、定制开发、交流探讨或 Issue 反馈，欢迎通过邮件联系我：
+
+- **Email**：[hekaixin66@gmail.com](mailto:hekaixin66@gmail.com)
 
 ---
 

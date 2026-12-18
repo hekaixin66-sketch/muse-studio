@@ -11,13 +11,16 @@ import type {
   ProtocolBrowserTask,
   ProtocolChatHistory,
   ProtocolMediaFile,
+  ProtocolSendChat,
   ProtocolSession,
   ProxyTestResult,
 } from '@muse/shared'
 import { MarkdownView, SandboxedHtmlPreview } from './markdown'
 import {
   api,
+  AttachmentStrip,
   client,
+  clipboardFiles,
   clock,
   connection,
   elapsed,
@@ -35,6 +38,7 @@ import {
   primaryGroup,
   UiIcon,
   UNGROUPED,
+  useAttachments,
   useData,
   useFleet,
   type FleetPreset,
@@ -69,6 +73,36 @@ function driverFull(driver: DriverKind): string {
 /** Aligns with backend dispatch eligibility: online + idle | completed | failed. */
 function canDispatch(a: Account): boolean {
   return a.connection === 'online' && ['idle', 'completed', 'failed'].includes(a.execution)
+}
+
+/**
+ * Sends a direct protocol chat message (optionally with uploaded attachment ids).
+ * Prefers the canonical POST /api/accounts/:id/protocol/chat endpoint and falls
+ * back to the legacy /protocol/chat/send path when the former is not mounted.
+ */
+async function protocolSendChat(accountId: string, payload: ProtocolSendChat): Promise<void> {
+  const body = JSON.stringify(payload)
+  const paths = [
+    `accounts/${encodeURIComponent(accountId)}/protocol/chat`,
+    `accounts/${encodeURIComponent(accountId)}/protocol/chat/send`,
+  ]
+  let firstMessage = ''
+  for (let i = 0; i < paths.length; i++) {
+    const res = await fetch('/api/' + paths[i], {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    })
+    if (res.ok) return
+    const data = await res.json().catch(() => null)
+    const message = typeof data?.error === 'string' && data.error ? data.error : '无法连接本机服务'
+    if (i === 0 && res.status === 404) {
+      firstMessage = message
+      continue
+    }
+    throw new Error(i === 0 ? message : message || firstMessage || '无法连接本机服务')
+  }
+  throw new Error(firstMessage || '无法连接本机服务')
 }
 
 function DriverBadge({ driver }: { driver: DriverKind }) {
@@ -728,6 +762,10 @@ function ProtocolLiveChat({
   const [sessionId, setSessionId] = useState('')
   const [draft, setDraft] = useState('')
   const [initializedSession, setInitializedSession] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
+  const { attachments, uploading, addFiles, removeAttachment, clearAttachments } =
+    useAttachments(notify)
+  const fileInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
   const online = account.connection === 'online'
@@ -769,13 +807,10 @@ function ProtocolLiveChat({
   })
 
   const sendMsg = useMutation({
-    mutationFn: (text: string) =>
-      api('accounts/' + account.accountId + '/protocol/chat/send', {
-        text,
-        ...(sessionId ? { sessionId } : {}),
-      }),
+    mutationFn: (payload: ProtocolSendChat) => protocolSendChat(account.accountId, payload),
     onSuccess: () => {
       setDraft('')
+      clearAttachments()
       void refetchChat()
       void refetchSessions()
     },
@@ -829,8 +864,28 @@ function ProtocolLiveChat({
 
   const handleSend = () => {
     const text = draft.trim()
-    if (!text || sendMsg.isPending) return
-    sendMsg.mutate(text)
+    if ((!text && attachments.length === 0) || uploading || sendMsg.isPending) return
+    sendMsg.mutate({
+      text,
+      sessionId: sessionId || undefined,
+      attachmentIds: attachments.length ? attachments.map((a) => a.id) : undefined,
+    })
+  }
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = clipboardFiles(e.clipboardData)
+    if (files.length > 0) {
+      e.preventDefault()
+      void addFiles(files)
+    }
+  }
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    const files = Array.from(e.dataTransfer?.files ?? [])
+    if (!files.length) return
+    e.preventDefault()
+    setDragActive(false)
+    void addFiles(files)
   }
 
   return (
@@ -970,15 +1025,88 @@ function ProtocolLiveChat({
         )}
       </div>
 
-      {/* Direct chat composer */}
-      <div className="space-y-1.5">
+      {/* Direct chat composer (supports click, paste, and drag & drop attachments) */}
+      <div
+        className="space-y-1.5 rounded-lg"
+        style={{
+          outline: dragActive ? '1.5px dashed var(--brand-border)' : '1.5px dashed transparent',
+          outlineOffset: 3,
+          background: dragActive ? 'var(--brand-soft)' : 'transparent',
+          transition: 'background-color 0.12s, outline-color 0.12s',
+        }}
+        onDragEnter={(e) => {
+          if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) setDragActive(true)
+        }}
+        onDragOver={(e) => {
+          if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+            e.preventDefault()
+            if (!dragActive) setDragActive(true)
+          }
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDragActive(false)
+        }}
+        onDrop={handleDrop}
+      >
+        {(attachments.length > 0 || uploading || dragActive) && (
+          <div className="flex flex-wrap items-center gap-2">
+            {attachments.length > 0 && (
+              <AttachmentStrip
+                attachments={attachments}
+                onRemove={removeAttachment}
+                label="待发送附件"
+              />
+            )}
+            {uploading && (
+              <span
+                role="status"
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-secondary)]"
+              >
+                <UiIcon icon="lucide:loader-2" size={11} className="animate-spin" />
+                上传中…
+              </span>
+            )}
+            {dragActive && (
+              <span className="text-[11px] text-[var(--ink-secondary)]">
+                松开鼠标即可添加图片、文件或视频
+              </span>
+            )}
+          </div>
+        )}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          hidden
+          aria-hidden="true"
+          tabIndex={-1}
+          accept="image/*,video/*,audio/*,.pdf,.zip,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,*"
+          style={{ display: 'none' }}
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? [])
+            e.target.value = ''
+            if (files.length) void addFiles(files)
+          }}
+        />
         <div className="flex gap-1.5 items-end">
+          <button
+            type="button"
+            className="tiny-btn shrink-0"
+            aria-label="添加图片、文件或视频"
+            title="发送图片、文件或视频（单文件最大 50 MB，最多 6 个）"
+            disabled={uploading || sendMsg.isPending}
+            onClick={() => fileInputRef.current?.click()}
+            style={{ padding: '0 9px', height: 32, minHeight: 32 }}
+          >
+            <UiIcon icon="lucide:paperclip" size={14} />
+          </button>
           <textarea
             className="flex-1 text-xs"
             rows={2}
-            placeholder="直接给这个 Muse 发消息（Enter 发送，Shift+Enter 换行）…"
+            placeholder="直接给这个 Muse 发消息（Enter 发送，Shift+Enter 换行，可粘贴或拖入图片/文件）…"
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault()
@@ -990,7 +1118,7 @@ function ProtocolLiveChat({
             <button
               type="button"
               className="tiny-btn primary-mini"
-              disabled={!draft.trim() || sendMsg.isPending}
+              disabled={(!draft.trim() && attachments.length === 0) || uploading || sendMsg.isPending}
               onClick={handleSend}
             >
               <UiIcon icon="lucide:send" size={11} />
@@ -1009,7 +1137,7 @@ function ProtocolLiveChat({
           </div>
         </div>
         <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-          <span>每 2.5 秒自动同步最新回复与执行步骤</span>
+          <span>每 2.5 秒自动同步最新回复与执行步骤 · 支持粘贴或拖入附件</span>
           {account.taskId && (
             <button type="button" className="link text-[11px]" onClick={() => openTask(account.taskId!)}>
               查看批次任务证据 →

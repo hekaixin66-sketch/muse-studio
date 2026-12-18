@@ -20,7 +20,9 @@ import type {
 } from '@muse/shared'
 import {
   api,
+  AttachmentStrip,
   client,
+  clipboardFiles,
   Evidence,
   groupLabel,
   Meter,
@@ -28,6 +30,7 @@ import {
   Overlay,
   primaryGroup,
   UiIcon,
+  useAttachments,
   useData,
   useFleet,
   type BatchDraft,
@@ -67,6 +70,14 @@ function Preview({ plan, done }: { plan: BatchPreview; done?: () => void }) {
         <small>{plan.route}</small>
       </div>
       <p className="text-[var(--ink)]">{plan.instruction}</p>
+      {plan.attachments?.length ? (
+        <div className="space-y-1.5">
+          <small className="block text-[var(--ink-secondary)]">
+            附带 {plan.attachments.length} 个多媒体附件
+          </small>
+          <AttachmentStrip attachments={plan.attachments} label="批次附带附件" />
+        </div>
+      ) : null}
       {plan.assignments?.length ? (
         <div className="space-y-1.5 max-h-44 overflow-auto pt-1">
           {plan.assignments.map((a) => {
@@ -126,6 +137,14 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
   const [instruction, setInstruction] = useState(draft?.instruction ?? '')
   const [itemsText, setItemsText] = useState((draft?.items ?? []).join('\n'))
   const [limit, setLimit] = useState(draft?.limit ? String(draft.limit) : '')
+  const { attachments, uploading, addFiles, removeAttachment, clearAttachments } =
+    useAttachments(notify)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+
+  const handleClose = () => {
+    clearAttachments()
+    close()
+  }
 
   const parsedItems = itemsText
     .split(/\r?\n/)
@@ -157,14 +176,22 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
           : { tag, ...(mixedDrivers ? { driver: driverScope } : {}) }),
         ...(strategy === 'shard' ? { items: parsedItems } : {}),
         ...(Number.isInteger(lim) && lim > 0 ? { limit: lim } : {}),
+        ...(attachments.length ? { attachmentIds: attachments.map((a) => a.id) } : {}),
       })
     },
   })
   return (
-    <Overlay title="新建批次" subtitle="支持广播、分片并发 (Map-Reduce) 与负载均衡路由" close={close}>
+    <Overlay title="新建批次" subtitle="支持广播、分片并发 (Map-Reduce) 与负载均衡路由" close={handleClose}>
       {preview.data ? (
         <>
-          <Preview plan={preview.data} done={close} />
+          <Preview
+            plan={
+              preview.data.attachments?.length || !attachments.length
+                ? preview.data
+                : { ...preview.data, attachments }
+            }
+            done={handleClose}
+          />
           <button className="link mt-3" onClick={() => preview.reset()}>
             修改计划
           </button>
@@ -226,8 +253,65 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
                   : '输入希望 Muse 完成的任务…（复杂目标可点右上角「AI 拆解分片」）'
               }
               onChange={(e) => setInstruction(e.target.value)}
+              onPaste={(e) => {
+                const files = clipboardFiles(e.clipboardData)
+                if (files.length > 0) {
+                  e.preventDefault()
+                  void addFiles(files)
+                }
+              }}
             />
           </label>
+
+          <div className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                hidden
+                aria-hidden="true"
+                tabIndex={-1}
+                accept="image/*,video/*,audio/*,.pdf,.zip,.txt,.md,.csv,.json,.doc,.docx,.xls,.xlsx,.ppt,.pptx,*"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? [])
+                  e.target.value = ''
+                  if (files.length) void addFiles(files)
+                }}
+              />
+              <button
+                type="button"
+                className="tiny-btn"
+                disabled={uploading}
+                aria-label="添加附件（图/文件/视频）"
+                title="添加图片、PDF、压缩包或视频（单文件最大 50 MB，最多 6 个）"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <UiIcon icon="lucide:paperclip" size={12} />
+                添加附件（图/文件/视频）
+              </button>
+              <small className="text-[11px] text-[var(--ink-secondary)]">
+                支持图片、PDF、压缩包、视频（≤50 MB，最多 6 个），将一并下发给目标真实 Muse
+              </small>
+              {uploading && (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1 text-[11px] text-[var(--ink-secondary)]"
+                >
+                  <UiIcon icon="lucide:loader-2" size={11} className="animate-spin" />
+                  上传中…
+                </span>
+              )}
+            </div>
+            {attachments.length > 0 && (
+              <AttachmentStrip
+                attachments={attachments}
+                onRemove={removeAttachment}
+                label="批次附件"
+              />
+            )}
+          </div>
 
           {strategy === 'shard' && (
             <label>
@@ -338,6 +422,7 @@ export function NewBatch({ draft, close }: { draft?: BatchDraft; close: () => vo
             className="primary w-full"
             disabled={
               preview.isPending ||
+              uploading ||
               !instruction.trim() ||
               (strategy === 'shard' && parsedItems.length === 0)
             }

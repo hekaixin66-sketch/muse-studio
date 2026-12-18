@@ -1,6 +1,14 @@
-import { createContext, useContext, useEffect, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, QueryClient } from '@tanstack/react-query'
-import type { Account, DurableEvent, ExecutionState, Progress, Settings, TaskResult } from '@muse/shared'
+import type {
+  Account,
+  DurableEvent,
+  ExecutionState,
+  Progress,
+  Settings,
+  TaskResult,
+  UploadedAttachment,
+} from '@muse/shared'
 import { UiIcon } from './icons'
 import { MuseAvatar, getMuseMood, moodMeta, type MuseMood } from './MuseAvatar'
 
@@ -148,6 +156,253 @@ export function duration(s: number) {
     : n >= 60
       ? Math.floor(n / 60) + 'm ' + (n % 60) + 's'
       : n + 's'
+}
+
+export const MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
+export const MAX_ATTACHMENTS = 6
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes < 1024) return `${Math.round(bytes)} B`
+  const units = ['KB', 'MB', 'GB', 'TB']
+  let value = bytes / 1024
+  let index = 0
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024
+    index += 1
+  }
+  const precision = value >= 100 ? 0 : value >= 10 ? 1 : 2
+  let text = value.toFixed(precision)
+  if (text.includes('.')) text = text.replace(/0+$/, '').replace(/\.$/, '')
+  return `${text} ${units[index]}`
+}
+
+export async function uploadAttachment(file: File): Promise<UploadedAttachment> {
+  const name = file.name || 'attachment.bin'
+  if (!file.size) throw new Error(`「${name}」是空文件，无法上传`)
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    throw new Error(`「${name}」大小 ${formatBytes(file.size)}，超过单文件 50 MB 上限`)
+  }
+  const res = await fetch('/api/uploads', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/octet-stream',
+      'x-filename': encodeURIComponent(name),
+      'x-mime-type': file.type || 'application/octet-stream',
+    },
+    body: file,
+  })
+  if (!res.ok) {
+    const data = await res.json().catch(() => null)
+    throw new Error(data?.error ?? `上传失败（HTTP ${res.status}）`)
+  }
+  return (await res.json()) as UploadedAttachment
+}
+
+export async function deleteAttachment(id: string): Promise<void> {
+  try {
+    await fetch('/api/uploads/' + encodeURIComponent(id), { method: 'DELETE' })
+  } catch {
+    // Best-effort cleanup for unsent attachment chips.
+  }
+}
+
+export function clipboardFiles(data: DataTransfer | null): File[] {
+  if (!data) return []
+  const files = Array.from(data.files ?? [])
+  if (files.length) return files
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind === 'file') {
+      const file = item.getAsFile()
+      if (file) files.push(file)
+    }
+  }
+  return files
+}
+
+/**
+ * Shared attachment state for the direct chat composer and batch dispatch modal.
+ * Uploads run sequentially, enforce the 6-file / 50 MB limits, and clean up
+ * removed (unsent) chips on the server best-effort.
+ */
+export function useAttachments(notify: (message: string) => void) {
+  const [attachments, setAttachments] = useState<UploadedAttachment[]>([])
+  const [uploading, setUploading] = useState(false)
+  const itemsRef = useRef<UploadedAttachment[]>([])
+  const reservedRef = useRef(0)
+  const activeBatchesRef = useRef(0)
+  const epochRef = useRef(0)
+  const queueRef = useRef<Promise<void>>(Promise.resolve())
+
+  useEffect(
+    () => () => {
+      epochRef.current += 1
+    },
+    [],
+  )
+
+  const commit = (next: UploadedAttachment[]) => {
+    itemsRef.current = next
+    setAttachments(next)
+  }
+
+  const addFiles = (input: File[] | FileList | null | undefined) => {
+    const list = Array.from(input ?? []).filter((file) => file instanceof File)
+    if (!list.length) return
+    const available = Math.max(0, MAX_ATTACHMENTS - reservedRef.current)
+    if (available === 0) {
+      notify(`最多只能添加 ${MAX_ATTACHMENTS} 个附件`)
+      return
+    }
+    let accepted = list
+    if (list.length > available) {
+      notify(`最多只能添加 ${MAX_ATTACHMENTS} 个附件，已忽略多余的 ${list.length - available} 个文件`)
+      accepted = list.slice(0, available)
+    }
+    const epoch = epochRef.current
+    reservedRef.current += accepted.length
+    activeBatchesRef.current += 1
+    setUploading(true)
+    const run = async () => {
+      try {
+        for (const file of accepted) {
+          try {
+            const uploaded = await uploadAttachment(file)
+            if (epochRef.current !== epoch) {
+              void deleteAttachment(uploaded.id)
+              continue
+            }
+            commit([...itemsRef.current, uploaded])
+          } catch (error) {
+            if (epochRef.current === epoch) {
+              reservedRef.current = Math.max(0, reservedRef.current - 1)
+              notify((error as Error).message || `上传「${file.name || '附件'}」失败`)
+            }
+          }
+        }
+      } finally {
+        activeBatchesRef.current -= 1
+        if (activeBatchesRef.current === 0) setUploading(false)
+      }
+    }
+    queueRef.current = queueRef.current.then(run, run)
+  }
+
+  const removeAttachment = (id: string) => {
+    if (!itemsRef.current.some((item) => item.id === id)) return
+    reservedRef.current = Math.max(0, reservedRef.current - 1)
+    commit(itemsRef.current.filter((item) => item.id !== id))
+    void deleteAttachment(id)
+  }
+
+  /** Clear staged attachments locally without deleting uploaded files (e.g. after sending). */
+  const clearAttachments = () => {
+    epochRef.current += 1
+    reservedRef.current = 0
+    commit([])
+  }
+
+  return { attachments, uploading, addFiles, removeAttachment, clearAttachments }
+}
+
+const attachmentIcons: Record<UploadedAttachment['kind'], string> = {
+  image: 'lucide:image',
+  video: 'lucide:film',
+  audio: 'lucide:music',
+  file: 'lucide:file-text',
+}
+
+export function AttachmentStrip({
+  attachments,
+  onRemove,
+  label = '已添加附件',
+}: {
+  attachments: UploadedAttachment[]
+  onRemove?: (id: string) => void
+  label?: string
+}) {
+  if (!attachments.length) return null
+  return (
+    <div role="list" aria-label={label} className="flex flex-wrap items-center gap-1.5">
+      {attachments.map((a) => (
+        <div
+          key={a.id}
+          role="listitem"
+          title={`${a.filename} · ${a.mimeType} · ${formatBytes(a.size)}`}
+          className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-lg text-xs"
+          style={{
+            padding: '3px 6px',
+            background: 'var(--surface-raised)',
+            border: '1px solid var(--hairline)',
+            color: 'var(--ink)',
+          }}
+        >
+          {a.kind === 'image' ? (
+            <img
+              src={'/api/uploads/' + encodeURIComponent(a.id) + '/content'}
+              alt={a.filename}
+              loading="lazy"
+              style={{
+                width: 28,
+                height: 28,
+                objectFit: 'cover',
+                borderRadius: 5,
+                border: '1px solid var(--hairline)',
+                background: 'var(--surface-sunken)',
+                flexShrink: 0,
+                display: 'block',
+              }}
+            />
+          ) : (
+            <span
+              className="inline-flex shrink-0 items-center justify-center rounded"
+              style={{
+                width: 28,
+                height: 28,
+                background: 'var(--surface-sunken)',
+                border: '1px solid var(--hairline)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <UiIcon icon={attachmentIcons[a.kind] ?? 'lucide:file-text'} size={14} />
+            </span>
+          )}
+          <span className="truncate text-[var(--ink)]" style={{ maxWidth: 120 }}>
+            {a.filename}
+          </span>
+          <span
+            className="shrink-0 font-mono text-[11px] text-[var(--ink-secondary)]"
+            style={{ whiteSpace: 'nowrap' }}
+          >
+            {formatBytes(a.size)}
+          </span>
+          {onRemove && (
+            <button
+              type="button"
+              aria-label={`移除附件 ${a.filename}`}
+              title="移除附件"
+              onClick={() => onRemove(a.id)}
+              className="inline-flex shrink-0 items-center justify-center rounded-full"
+              style={{
+                width: 20,
+                height: 20,
+                minHeight: 20,
+                padding: 0,
+                lineHeight: 1,
+                borderRadius: '50%',
+                cursor: 'pointer',
+                background: 'var(--surface-sunken)',
+                border: '1px solid var(--hairline)',
+                color: 'var(--ink-secondary)',
+              }}
+            >
+              <UiIcon icon="lucide:x" size={11} />
+            </button>
+          )}
+        </div>
+      ))}
+    </div>
+  )
 }
 
 export function elapsed(a: Account, time: number) {

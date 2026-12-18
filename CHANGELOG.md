@@ -4,6 +4,18 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.1] - 2026-12-18
+
+### Added & Hardened
+- **Phase A — 50-Muse Real-Time State & Protocol Scale Hardening**:
+  - `BridgePool` (`apps/server/src/drivers/muse/bridge.ts`): default `maxBuckets` raised `16 -> 64` (`MUSE_BRIDGE_MAX_BUCKETS` configurable), never evicts buckets with in-flight pending RPCs, per-account bucket affinity for targeted `closeAccount`.
+  - `muse_bridge.py`: configurable `MUSE_BRIDGE_WORKERS` (default `24`, clamped `4..64`) and single-flight per-account gateway creation lock preventing duplicate connections.
+  - `RealProtocolDriver` & `Dispatcher`: pre-send vs post-send error classification (pre-send transient failures auto-requeue up to 3x instead of falsely trapping in `delivery_uncertain`), automatic pending approval closure when remote approvals clear or tasks finish, independent 15s approval polling + 10s step throttling.
+  - `Fleet` & `Hub`: 12-way staggered protocol reconcile concurrency budget across 50 accounts, 3-strike consecutive failure degradation (`online -> unavailable/stale`) with exponential backoff reconnect, startup connect retry, idle `vm.health` `syncedAt` update, Connector idle-poll fsync throttling, and 250ms SSE snapshot / 1000ms daily refresh coalescing.
+- **Phase B — Multi-Turn Master Agent & 50-Muse Frontend UX**:
+  - Built-in Master Agent (`apps/server/src/agent/`): bounded 3-round multi-turn tool loop with `history` + live fleet composition context, `toolTrace` badges, 5 new fleet management tools (`get_fleet_summary`, `plan_batch`, `reconcile_muse`, `restore_muse_auth`, `tag_muse`), driver-aware `list_muses`/`get_muse_status` output, and explicit Chinese refusal for disallowed direct `dispatch_batch`/`run_schedule` calls.
+  - Frontend (`apps/web/src/`): raised AI batch shard planner cap `20 -> 50`, added driver filter + `真实`/`CONN`/`模拟` badges in Fleet Roster, `sessionStorage` chat persistence + clear button + toolTrace chips in `AssistantDock`, memoized `FleetContext` + 2s clock tick, and paused-frame suppression + staggered pathfinding in `MuseOfficeCanvas`.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

@@ -6,6 +6,8 @@
 
 **本地轻量化 50+ Meta Muse (`muse.ai`) 智能体舰队控制平面 · 黑白机能二次元实时指挥台**
 
+**简体中文** · **[English](README.en.md)**
+
 *Lightweight Local Control Plane, 60fps Monochrome ACG Office Canvas, AI Orchestrator, REST Dispatch API & MCP Server for Managing 50+ Meta Muse Agents.*
 
 [![Node.js >= 22.17](https://img.shields.io/badge/Node.js-%E2%89%A522.17-101010?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)

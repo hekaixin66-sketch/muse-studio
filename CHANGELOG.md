@@ -4,6 +4,20 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.2.0] - 2026-12-18
+
+### Added
+- **Full Cross-Platform Support (Windows 10/11, macOS 13+, Linux Desktop & Headless VPS)**:
+  - **Cross-Platform `LocalVault` (`apps/server/src/vault/`)**: AES-256-GCM envelope encryption (`*.vault`, AAD bound to vault ID + key name) with pluggable OS master-key backends — Windows DPAPI (`CurrentUser`, with zero-migration legacy `*.dpapi` read compatibility), macOS Keychain (`/usr/bin/security -i` stdin), Linux Secret Service (`secret-tool`), plus headless `keyfile` (`0600` outside `data/`), `env` (`MUSE_VAULT_KEY`), and `passphrase` (`scrypt`).
+  - **System Capabilities API (`GET /api/system/capabilities`)**: Reports OS platform/arch, active vault backend & security tier, Python sidecar runtime, GUI availability, installed browsers (`chrome` / `edge` / `chromium` / `brave`), and auto-start status.
+  - **Cross-Platform Node CLI Scripts**: `scripts/setup-python.mjs` (`.venv` provisioning across all 3 OSes), `scripts/start-muse.mjs` (`pnpm launch`), and `scripts/startup.mjs` (`pnpm startup:install/status/uninstall` supporting Windows Startup `.lnk`, macOS `LaunchAgents` plist, and Linux `systemd --user` service).
+  - **3-OS GitHub Actions CI Matrix**: Automated `ubuntu-latest`, `macos-latest`, and `windows-latest` verification covering typecheck, build, unit tests, 50-agent stress gate, dual-mode Playwright UI smoke, and real Python sidecar bridge ping.
+
+### Changed & Hardened
+- **Python Sidecar & Process Lifecycle**: Cross-platform `.venv` discovery, `MUSE_VAULT_*` env sanitization before child spawn, POSIX process-group cleanup (`detached: true` + `SIGTERM`/`SIGKILL`), Windows `taskkill /T /F`, `stdin` error handling, LRU eviction fix, and `os._exit(0)` orphan prevention in `muse_bridge.py`.
+- **Browser Login & Headless Fallback**: Cross-platform Chrome/Edge/Chromium/Brave discovery, instant fail-fast on headless Linux servers with UI auto-switching to Manual Cookie Import, cancel-during-launch race fix, 30s launch timeout, and structured `RefreshResult` handling (preventing false `auth_required` transitions on transient errors).
+- **POSIX Security & Lock Hardening**: `umask(0o077)` on POSIX startup, `0700` directories, `0600` atomic writes, holder-UUID lock verification with atomic tombstone stale-lock recovery, and graceful idempotent shutdown across `SIGINT`/`SIGTERM`/`SIGHUP`/`SIGBREAK`.
+
 ## [0.1.0] - 2026-12-18
 
 ### Added

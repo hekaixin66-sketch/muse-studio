@@ -59,6 +59,8 @@ def _gateway_closed(gw: Any) -> bool:
 
 
 def _classify_error(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, (ModuleNotFoundError, ImportError)):
+        return "PYTHON_DEPS_MISSING", "Python 协议依赖缺失，请先运行 pnpm setup:python 后重试"
     name = exc.__class__.__name__
     raw = str(exc) or name
     lower = raw.lower()
@@ -674,6 +676,10 @@ def main() -> int:
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
         _close_all()
+        with contextlib.suppress(Exception):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        os._exit(0)
     return 0
 
 

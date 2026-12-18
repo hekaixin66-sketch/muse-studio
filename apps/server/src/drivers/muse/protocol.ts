@@ -202,6 +202,7 @@ export class RealProtocolDriver implements MuseDriver {
       }
     }
     const login = this.browser.getState(accountId)
+    const caps = this.browser.getCapabilities()
     return {
       accountId,
       hasCookie,
@@ -220,6 +221,9 @@ export class RealProtocolDriver implements MuseDriver {
       effectiveProxyDisplay: effective.display,
       loginStatus: login.status,
       loginMessage: login.message,
+      browserLoginAvailable: caps.interactiveLogin,
+      browserLoginReason: caps.reason,
+      availableBrowsers: caps.candidates.map((c) => c.kind),
     }
   }
 

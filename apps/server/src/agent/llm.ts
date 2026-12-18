@@ -8,7 +8,7 @@ import type {
 } from '@muse/shared'
 import type { BridgeTransport } from '../drivers/muse/bridge.js'
 import type { ProxyPreferences } from '../drivers/muse/proxy.js'
-import type { Preferences } from '../vault/index.js'
+import { VaultError, type Preferences } from '../vault/index.js'
 
 const reply = z.object({
   choices: z
@@ -102,8 +102,9 @@ export class Llm {
     try {
       const eff = await this.proxyPrefs.resolveEffective('inherit')
       if (eff.proxyUrl) return { proxyUrl: eff.proxyUrl, label: eff.display }
-    } catch {
-      // Fallback to direct if proxy config incomplete
+    } catch (err) {
+      // Never silently fall back to direct if vault decryption failed!
+      if (err instanceof VaultError) throw err
     }
     return { proxyUrl: '', label: '本地直连' }
   }

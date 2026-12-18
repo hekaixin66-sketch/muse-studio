@@ -5,10 +5,38 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createApp } from '../server/dist/routes/app.js'
+import { MemoryVault } from '../server/dist/vault/index.js'
+import { discoverSystemBrowser } from '../server/dist/drivers/muse/browser.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'muse-ui-'))
-const { app } = await createApp({ dir, serveWeb: true })
+const { app } = await createApp({ dir, serveWeb: true, seed: true, vault: new MemoryVault() })
 let browser, vite
+
+async function launchSmokeBrowser() {
+  if (process.env.BROWSER_CHANNEL) {
+    return chromium.launch({ channel: process.env.BROWSER_CHANNEL, headless: true })
+  }
+  if (process.env.MUSE_SMOKE_BROWSER === 'chromium') {
+    return chromium.launch({ headless: true })
+  }
+  // Prefer Playwright-managed Chromium if installed, otherwise fall back cleanly to system browser
+  try {
+    return await chromium.launch({ headless: true })
+  } catch {
+    const sys = discoverSystemBrowser('auto')
+    if (sys?.executablePath) {
+      return chromium.launch({ executablePath: sys.executablePath, headless: true })
+    }
+    if (sys?.channel) {
+      return chromium.launch({ channel: sys.channel, headless: true })
+    }
+    return chromium.launch({
+      channel: process.platform === 'win32' ? 'msedge' : 'chrome',
+      headless: true,
+    })
+  }
+}
+
 try {
   let url = await app.listen({ host: '127.0.0.1', port: 0 })
   if (process.argv.includes('--vite')) {
@@ -21,7 +49,7 @@ try {
     await vite.listen()
     url = vite.resolvedUrls.local[0]
   }
-  browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL ?? 'msedge', headless: true })
+  browser = await launchSmokeBrowser()
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
   page.setDefaultTimeout(12000)
   const errors = []
@@ -67,8 +95,8 @@ try {
   await click('关闭')
   await click('实时办公室')
 
-  // 2. Command Palette (Ctrl+K)
-  await page.keyboard.press('Control+k')
+  // 2. Command Palette (Cmd+K on macOS, Ctrl+K on Win/Linux)
+  await page.keyboard.press(process.platform === 'darwin' ? 'Meta+k' : 'Control+k')
   await page.getByRole('dialog', { name: '全局命令面板' }).waitFor()
   await page.keyboard.press('Escape')
 

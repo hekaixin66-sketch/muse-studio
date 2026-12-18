@@ -1,6 +1,6 @@
 {
   "name": "muse-fleet-manager",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local lightweight control plane, 60fps monochrome ACG office dashboard, AI orchestrator & MCP server for managing 50+ Meta Muse (muse.ai) personal AI agents.",
   "homepage": "https://github.com/hekaixin66-sketch/muse-studio",
   "repository": {
@@ -27,9 +27,11 @@
     "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm stress",
     "mcp": "tsx --conditions=development apps/server/src/agent/mcp.ts",
     "start": "node apps/server/dist/index.js",
-    "setup:python": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-muse-python.ps1",
-    "startup:install": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-startup.ps1",
-    "startup:uninstall": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/uninstall-startup.ps1"
+    "launch": "node scripts/start-muse.mjs",
+    "setup:python": "node scripts/setup-python.mjs",
+    "startup:install": "node scripts/startup.mjs install",
+    "startup:uninstall": "node scripts/startup.mjs uninstall",
+    "startup:status": "node scripts/startup.mjs status"
   },
   "devDependencies": {
     "@types/node": "^22.15.30",

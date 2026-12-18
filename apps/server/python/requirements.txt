@@ -1,2 +1,3 @@
-# Locked Meta Muse protocol client for local stdio sidecar
+# Locked Meta Muse protocol client and HTTP/TLS impersonation runtime for cross-platform sidecar
 muse-cli==0.3.34
+curl-cffi==0.17.1

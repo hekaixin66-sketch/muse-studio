@@ -15,7 +15,7 @@ import { createApp } from '../src/routes/app.js'
 import { MemoryVault } from '../src/vault/index.js'
 import { MockDriver } from '../src/drivers/mock.js'
 import { normalizeMuseCookies } from '../src/drivers/muse/cookies.js'
-import { BridgeError, BridgePool, type BridgeTransport } from '../src/drivers/muse/bridge.js'
+import { BridgeError, BridgePool, detectPythonRuntime, type BridgeTransport } from '../src/drivers/muse/bridge.js'
 import { normalizeProxyUrl } from '../src/drivers/muse/proxy.js'
 
 const H = { host: '127.0.0.1:4317', 'content-type': 'application/json' }
@@ -682,7 +682,17 @@ test('Phase 4B: global & per-account proxy config, ProtocolDriver E2E, MCP gate 
   }
 })
 
-test('Phase 4B: real Python stdio muse_bridge.py ping & clean shutdown', async () => {
+test('Phase 4B: real Python stdio muse_bridge.py ping & clean shutdown', async (t) => {
+  const mode = process.env.MUSE_TEST_REAL_BRIDGE
+  if (mode === '0') {
+    t.skip('Skipped because MUSE_TEST_REAL_BRIDGE=0')
+    return
+  }
+  const py = detectPythonRuntime()
+  if (mode !== '1' && py.source !== 'venv' && py.source !== 'env') {
+    t.skip('Skipped because isolated Python sidecar (.venv) is not provisioned; run pnpm setup:python or set MUSE_TEST_REAL_BRIDGE=1')
+    return
+  }
   const pool = new BridgePool()
   try {
     const pong = await pool.call<{ ok: boolean; museCliVersion: string; pid: number }>(

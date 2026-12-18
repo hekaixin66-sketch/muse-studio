@@ -2,6 +2,11 @@ import { fileURLToPath } from 'node:url'
 import { createApp } from './routes/app.js'
 import { acquireDirLock } from './core/lock.js'
 
+if (process.platform !== 'win32' && typeof process.umask === 'function') {
+  // Restrict default permissions on newly created DB, settings, vault, and profile files to user-only
+  process.umask(0o077)
+}
+
 const port = Number(process.env.MUSE_PORT ?? 4317)
 const dir = process.env.MUSE_DATA_DIR ?? fileURLToPath(new URL('../../../data/', import.meta.url))
 const seedEnv = (process.env.MUSE_SEED ?? '').trim().toLowerCase()
@@ -28,12 +33,35 @@ try {
   process.exit(1)
 }
 
+let shutdownPromise: Promise<void> | null = null
+const gracefulShutdown = () => {
+  if (shutdownPromise) return shutdownPromise
+  shutdownPromise = (async () => {
+    const forceTimer = setTimeout(() => {
+      lock.release()
+      process.exit(0)
+    }, 15_000)
+    forceTimer.unref()
+    try {
+      await app.close()
+    } finally {
+      clearTimeout(forceTimer)
+      lock.release()
+    }
+  })()
+  return shutdownPromise
+}
+
 try {
   await app.listen({ host: '127.0.0.1', port })
   console.log('Muse Fleet Manager http://127.0.0.1:' + port + (seed ? '' : ' (seed=none)'))
-  for (const signal of ['SIGINT', 'SIGTERM']) {
+  const signals: NodeJS.Signals[] =
+    process.platform === 'win32'
+      ? ['SIGINT', 'SIGTERM', 'SIGBREAK']
+      : ['SIGINT', 'SIGTERM', 'SIGHUP']
+  for (const signal of signals) {
     process.once(signal, () => {
-      void app.close().finally(() => lock.release())
+      void gracefulShutdown()
     })
   }
 } catch {

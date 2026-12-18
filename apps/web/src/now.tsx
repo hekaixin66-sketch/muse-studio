@@ -3,6 +3,7 @@ import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   Account,
   AccountProxyMode,
+  BrowserChoice,
   ConnectorTokenResponse,
   DurableEvent,
   ProtocolAccountInfo,
@@ -966,7 +967,7 @@ export function AccountDrawer({
   const [newTag, setNewTag] = useState('')
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [connectorCred, setConnectorCred] = useState<ConnectorTokenResponse | null>(null)
-  const [browserChoice, setBrowserChoice] = useState<'auto' | 'chrome' | 'edge'>('auto')
+  const [browserChoice, setBrowserChoice] = useState<BrowserChoice>('auto')
   const [cookieInput, setCookieInput] = useState('')
   const [showCookieBox, setShowCookieBox] = useState(false)
   const [acctProxyMode, setAcctProxyMode] = useState<AccountProxyMode>('inherit')
@@ -986,8 +987,13 @@ export function AccountDrawer({
   })
 
   useEffect(() => {
-    if (protoInfo) setAcctProxyMode(protoInfo.proxyMode)
-  }, [protoInfo?.proxyMode])
+    if (protoInfo) {
+      setAcctProxyMode(protoInfo.proxyMode)
+      if (protoInfo.browserLoginAvailable === false && !protoInfo.hasCookie) {
+        setShowCookieBox(true)
+      }
+    }
+  }, [protoInfo?.proxyMode, protoInfo?.browserLoginAvailable, protoInfo?.hasCookie])
 
   useEffect(() => {
     if (initialDate) {
@@ -1047,10 +1053,16 @@ export function AccountDrawer({
 
   const startLogin = useMutation({
     mutationFn: () =>
-      api('accounts/' + a.accountId + '/protocol/login/start', { browser: browserChoice }),
-    onSuccess: () => {
+      api<{ status?: string; message?: string }>('accounts/' + a.accountId + '/protocol/login/start', {
+        browser: browserChoice,
+      }),
+    onSuccess: (res) => {
       void refetchProto()
-      notify('已启动隔离浏览器，请在新窗口中手动登录 muse.ai')
+      if (res?.status === 'failed') {
+        notify(res.message || '当前环境无法启动浏览器登录，请使用手动粘贴 Cookie')
+      } else {
+        notify('已启动隔离浏览器，请在新窗口中手动登录 muse.ai')
+      }
     },
   })
 
@@ -1072,7 +1084,7 @@ export function AccountDrawer({
       setShowCookieBox(false)
       void client.invalidateQueries({ queryKey: ['accounts'] })
       void refetchProto()
-      notify('Muse Cookie 验证通过并已通过 DPAPI 加密保存，账号已上线')
+      notify('Muse Cookie 验证通过并已安全加密保存，账号已上线')
     },
   })
 
@@ -1387,39 +1399,50 @@ export function AccountDrawer({
                   </div>
                 )}
 
-                {/* Channel A: One-click isolated Chrome/Edge login */}
+                {/* Channel A: One-click isolated browser login (auto-adapts to headless Linux VPS) */}
                 <div className="space-y-1.5 pt-1 border-t border-[var(--hairline)]">
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      className="text-xs py-1 px-2"
-                      value={browserChoice}
-                      onChange={(e) => setBrowserChoice(e.target.value as 'auto' | 'chrome' | 'edge')}
-                    >
-                      <option value="auto">自动选 Chrome/Edge</option>
-                      <option value="chrome">Google Chrome</option>
-                      <option value="edge">Microsoft Edge</option>
-                    </select>
-                    {protoInfo && ['launching', 'waiting_login', 'verifying'].includes(protoInfo.loginStatus) ? (
-                      <button
-                        type="button"
-                        className="tiny-btn flex-1"
-                        disabled={cancelLogin.isPending}
-                        onClick={() => cancelLogin.mutate()}
+                  {protoInfo?.browserLoginAvailable === false ? (
+                    <div className="p-2 rounded bg-[var(--surface-raised)] border border-[var(--hairline)] text-[11px] text-[var(--ink-secondary)]">
+                      {protoInfo.browserLoginReason === 'headless'
+                        ? '当前服务端运行在无图形界面环境（Linux VPS / 容器），不支持弹窗登录；请在下方直接粘贴已登录的 Cookie 导入。'
+                        : '当前服务端未检测到可用浏览器（Chrome / Edge / Chromium / Brave），可安装浏览器或直接在下方粘贴 Cookie 导入。'}
+                    </div>
+                  ) : (
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        className="text-xs py-1 px-2"
+                        value={browserChoice}
+                        onChange={(e) => setBrowserChoice(e.target.value as BrowserChoice)}
                       >
-                        取消登录窗口
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        className="tiny-btn primary-mini flex-1"
-                        disabled={startLogin.isPending}
-                        onClick={() => startLogin.mutate()}
-                      >
-                        <UiIcon icon="lucide:globe" size={11} />
-                        一键浏览器登录
-                      </button>
-                    )}
-                  </div>
+                        <option value="auto">自动选择系统浏览器</option>
+                        <option value="chrome">Google Chrome</option>
+                        <option value="edge">Microsoft Edge</option>
+                        <option value="chromium">Chromium</option>
+                        <option value="brave">Brave Browser</option>
+                      </select>
+                      {protoInfo &&
+                      ['launching', 'waiting_login', 'verifying'].includes(protoInfo.loginStatus) ? (
+                        <button
+                          type="button"
+                          className="tiny-btn flex-1"
+                          disabled={cancelLogin.isPending}
+                          onClick={() => cancelLogin.mutate()}
+                        >
+                          取消登录窗口
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="tiny-btn primary-mini flex-1"
+                          disabled={startLogin.isPending}
+                          onClick={() => startLogin.mutate()}
+                        >
+                          <UiIcon icon="lucide:globe" size={11} />
+                          一键浏览器登录
+                        </button>
+                      )}
+                    </div>
+                  )}
                   {protoInfo?.loginMessage && (
                     <small className="block text-[11px]">{protoInfo.loginMessage}</small>
                   )}
@@ -1577,7 +1600,7 @@ export function AccountDrawer({
                     <div>Pull: POST {connectorCred.pullUrl}</div>
                     <div>Report: POST {connectorCred.reportUrl}</div>
                     <small className="block font-sans">
-                      令牌仅显示一次，哈希已通过 Windows DPAPI 加密存储。请配置客户端并发起首次 pull-task 握手后自动上线。
+                      令牌仅显示一次，哈希已通过本机安全凭据库加密存储。请配置客户端并发起首次 pull-task 握手后自动上线。
                     </small>
                   </div>
                 ) : (

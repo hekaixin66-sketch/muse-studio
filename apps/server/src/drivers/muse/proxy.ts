@@ -63,7 +63,7 @@ export function maskSubscriptionPreview(rawUrl: string): string {
   if (!rawUrl.trim()) return ''
   try {
     const u = new URL(rawUrl)
-    return `${u.protocol}//${u.host}${u.pathname.slice(0, 32)}${u.search ? '?***' : ''}`
+    return `${u.protocol}//${u.host}/***`
   } catch {
     return ''
   }
@@ -76,7 +76,9 @@ export function parsePlaywrightProxy(rawUrl: string): {
 } | undefined {
   if (!rawUrl.trim()) return undefined
   const u = new URL(rawUrl)
-  const server = `${u.protocol}//${u.hostname}${u.port ? ':' + u.port : ''}`
+  // Chromium / Playwright expects socks5:// rather than curl's socks5h://
+  const proto = u.protocol === 'socks5h:' ? 'socks5:' : u.protocol
+  const server = `${proto}//${u.hostname}${u.port ? ':' + u.port : ''}`
   const username = u.username ? decodeURIComponent(u.username) : undefined
   const password = u.password ? decodeURIComponent(u.password) : undefined
   return { server, ...(username ? { username } : {}), ...(password ? { password } : {}) }

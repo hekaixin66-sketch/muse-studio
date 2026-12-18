@@ -8,6 +8,7 @@
 
 **[简体中文](README.md)** · **English**
 
+[![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-101010?style=flat-square)](docs/LOCAL.md)
 [![Node.js >= 22.17](https://img.shields.io/badge/Node.js-%E2%89%A522.17-101010?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-101010?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Built--in-101010?style=flat-square&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
@@ -40,13 +41,14 @@
   - Exclusive public-zone occupancy, 5 distinct workstation bays, nap & coffee lounge, Sentinel approval desk, IT server corner, smooth group camera focus, and crisp screen-space nameplates & deduplicated task bubbles.
 - **Real Meta Muse (`muse.ai`) Native Connectivity**:
   - Isolated Python sidecar (`muse-cli` + `curl_cffi`) pooled strictly by proxy bucket — supports global & per-account **Direct / Clash subscription & node selector / dedicated Static IP** proxies without fallback leaks;
-  - Isolated Chrome / Edge profile login & manual Cookie import, encrypted at rest with **Windows DPAPI (`CurrentUser`)**;
+  - Isolated Chrome / Edge / Chromium / Brave profile login & manual Cookie import (headless Linux servers automatically prioritize Cookie import);
+  - Cross-platform encrypted credential vault (AES-256-GCM envelope backed by **Windows DPAPI / macOS Keychain / Linux Secret Service**, plus `keyfile (0600)` / env key / `scrypt` passphrase for headless VPS);
   - Built-in **Live Chat** (Markdown, images, HTTP `Range` video playback, audio, strictly sandboxed HTML iframe preview) and **VM Live Browser Viewer**.
 - **Multi-Provider AI & Smart Orchestration**:
   - One-click presets for **OpenAI / DeepSeek / SiliconFlow / OpenRouter / local Ollama (no API key required)**, proxy-routed LLM calls, model listing, connection diagnostics, and **AI Shard Batch Planner** (`POST /api/batches/plan`);
   - Supports **Broadcast**, **Sharded Map-Reduce (`{{item}}`)**, and **Least-Busy Load Balancing**, plus deterministic SQL metrics paired with 10-way hierarchical batch summarization.
 - **Controlled External Task Dispatch (REST API + 12-Tool MCP Server)**:
-  - Issue DPAPI-hashed `md_...` Dispatch API keys for external scripts, n8n, or orchestrators to call `POST /api/dispatch/submit` (`dryRun` preview, `[API]` audit prefix, single-task-per-account queue);
+  - Issue vault-protected `md_...` Dispatch API keys for external scripts, n8n, or orchestrators to call `POST /api/dispatch/submit` (`dryRun` preview, `[API]` audit prefix, single-task-per-account queue);
   - Built-in local `stdio` MCP Server (12 tools) and scheduled daily digest / health check routines.
 - **Security & Compliance Boundaries**:
   - Strict real vs. mock account isolation preventing cross-driver batch mixing;
@@ -57,14 +59,14 @@
 ## Quick Start
 
 ### Prerequisites
-- **OS**: Windows 10 / 11 (uses Windows DPAPI for local credential encryption)
-- **Node.js**: `>= 22.17` (built-in `node:sqlite`, no native C++ toolchain required)
+- **OS**: **Windows 10/11**, **macOS 13+** (Apple Silicon & Intel), or **Linux** (Ubuntu / Debian / Fedora / Arch Desktop & Headless VPS)
+- **Node.js**: `>= 22.17` (built-in `node:sqlite`, zero native C++ toolchain required across all OSes)
 - **pnpm**: `10.x`
 - **Python 3.10+** *(optional: required only for connecting real `muse.ai` accounts)*
 
 ### 1. Install & Run in Development
 
-```powershell
+```bash
 pnpm install --frozen-lockfile
 pnpm dev
 ```
@@ -73,22 +75,30 @@ Open **http://127.0.0.1:5173** in your browser.
 
 ### 2. Set Up Real `muse.ai` Python Sidecar *(Optional)*
 
-```powershell
+```bash
 pnpm setup:python
 ```
 
-This creates an isolated virtualenv at `apps/server/python/.venv` and installs `muse-cli` and `curl_cffi` without touching your global Python installation. Then add real accounts via **Add Account → Real Account** (Browser Login or Cookie Import).
+This creates an isolated virtualenv at `apps/server/python/.venv` and installs `muse-cli` and `curl_cffi` across Windows, macOS, and Linux without touching your global Python installation. Then add real accounts via **Add Account → Real Account** (Browser Login or Cookie Import).
 
-### 3. Single-Process Production & Auto-Start
+### 3. Single-Process Production & Cross-Platform Auto-Start
 
-```powershell
+```bash
+# Build, start, and open the browser in one command
+pnpm launch
+
+# Or build and start manually
 pnpm build
 pnpm start
-# Or register Windows per-user auto-start (no admin rights required)
+
+# Install / check / remove per-user auto-start (no root/admin required)
+# Windows: Startup shortcut | macOS: LaunchAgents plist | Linux: systemd --user
 pnpm startup:install
+pnpm startup:status
+pnpm startup:uninstall
 ```
 
-Production UI & API listen exclusively on **`http://127.0.0.1:4317`** (loopback only).
+Production UI & API listen exclusively on **`http://127.0.0.1:4317`** (loopback only). On headless Linux VPS hosts, connect securely over an SSH tunnel: `ssh -N -L 4317:127.0.0.1:4317 user@your-vps`.
 
 ---
 
@@ -133,7 +143,7 @@ muse/
 │   └── web/              # React 19 + Vite + Tailwind v4 monochrome ACG live dashboard
 ├── packages/
 │   └── shared/           # Shared Zod schemas & domain contracts across server, web & MCP
-├── scripts/              # Python setup, one-click launcher & Windows startup scripts
+├── scripts/              # Cross-platform Node scripts: Python setup, launcher & Win/macOS/Linux startup
 ├── docs/                 # Architecture & local operations documentation
 └── assets/               # Brand icon & showcase screenshots
 ```
@@ -142,9 +152,9 @@ muse/
 
 ## Roadmap
 
-- **`v0.1.0` (Current Open-Source Release)**: Single-process control plane, real `muse.ai` Python sidecar + proxy bucketing, monochrome dark/light ACG dashboard, multi-provider AI + shard planner, REST dispatch API & 12-tool MCP Server.
-- **`v0.2.0` (Cross-Platform & Proxy Intelligence)**: macOS Keychain & Linux Secret Service credential vaults, proxy subscription auto-benchmarking & failover, recurring Cron batch dispatch.
-- **`v0.3.0` (Multi-Agent Collaboration)**: Multi-stage DAG pipelines (feeding outputs across Muses), Webhook notifications (Feishu / DingTalk / Discord / Telegram), full-text artifact search & diffing.
+- **`v0.1.0`**: Single-process control plane, real `muse.ai` Python sidecar + proxy bucketing, monochrome dark/light ACG dashboard, multi-provider AI + shard planner, REST dispatch API & 12-tool MCP Server.
+- **`v0.2.0` (Current Release · Full Cross-Platform)**: Native support for **Windows, macOS, and Linux (Desktop & Headless VPS)**; cross-platform AES-256-GCM LocalVault (DPAPI / macOS Keychain / Linux Secret Service / keyfile / env / passphrase); Chrome/Edge/Chromium/Brave discovery + headless auto-fallback; unified Node CLI scripts & `launchd`/`systemd --user`/Startup managers; 3-OS GitHub Actions CI matrix.
+- **`v0.3.0` (Multi-Agent Collaboration & Proxy Intelligence)**: Multi-stage DAG pipelines (feeding outputs across Muses), proxy subscription auto-benchmarking & failover, Webhook notifications (Feishu / DingTalk / Discord / Telegram), full-text artifact search & diffing.
 - **`v1.0.0` (Desktop & Ecosystem)**: Lightweight Tauri / Electron tray installer, pluggable Driver SDK, community task template hub.
 
 ---

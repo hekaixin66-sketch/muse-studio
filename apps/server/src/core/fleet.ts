@@ -4,6 +4,7 @@ import type {
   Account,
   AccountProxyUpdate,
   Approval,
+  BrowserChoice,
   ConnectorReport,
   CreateAccount,
   DispatchApiStatus,
@@ -13,16 +14,17 @@ import type {
   DurableEvent,
   ImportMuseCookie,
   SyncCursor,
+  SystemCapabilities,
   Task,
 } from '@muse/shared'
 import type { z } from 'zod'
 import { Store } from '../db/store.js'
 import { MockDriver, eventBase, now } from '../drivers/mock.js'
 import { ConnectorDriver } from '../drivers/adapters.js'
-import { BridgeError, type BridgeTransport } from '../drivers/muse/bridge.js'
+import { BridgeError, detectPythonRuntime, type BridgeTransport } from '../drivers/muse/bridge.js'
 import { RealProtocolDriver } from '../drivers/muse/protocol.js'
 import { ProxyPreferences } from '../drivers/muse/proxy.js'
-import { DpapiVault, Preferences, type Vault } from '../vault/index.js'
+import { LocalVault, Preferences, type Vault } from '../vault/index.js'
 import { ActivityEngine } from './activity.js'
 import { Dispatcher } from './dispatch.js'
 import { Hub, Journal } from './events.js'
@@ -65,7 +67,7 @@ export class Fleet {
   private tickCount = 0
   private connectorTimeoutMs: number
   constructor(readonly options: Options) {
-    const { dir, vault = new DpapiVault(join(dir, 'vault')) } = options
+    const { dir, vault = new LocalVault(join(dir, 'vault')) } = options
     this.connectorTimeoutMs = options.connectorTimeoutMs ?? 120_000
     this.db = new Store(join(dir, 'fleet.db'))
     this.prefs = new Preferences(join(dir, 'settings.json'), vault)
@@ -387,7 +389,53 @@ export class Fleet {
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     return this.protocol.updateAccountProxy(id, update)
   }
-  async startBrowserLogin(id: string, browser: 'auto' | 'chrome' | 'edge' = 'auto') {
+  async getSystemCapabilities(): Promise<SystemCapabilities> {
+    const platform =
+      process.platform === 'win32' || process.platform === 'darwin' || process.platform === 'linux'
+        ? process.platform
+        : 'other'
+    const vaultInfo = this.prefs.vault.status
+      ? await this.prefs.vault.status()
+      : {
+          backend: 'memory' as const,
+          label: '本地安全存储',
+          securityLevel: 'memory' as const,
+          available: true,
+        }
+    const browserCaps = this.protocol.browser.getCapabilities()
+    const pyInfo = detectPythonRuntime()
+    const startupBackend =
+      platform === 'win32'
+        ? 'windows-startup'
+        : platform === 'darwin'
+          ? 'macos-launchd'
+          : platform === 'linux'
+            ? 'linux-systemd-user'
+            : 'unsupported'
+    return {
+      platform,
+      arch: process.arch,
+      nodeVersion: process.version,
+      vault: vaultInfo,
+      browser: {
+        guiAvailable: browserCaps.guiAvailable,
+        installed: browserCaps.installed,
+        interactiveLogin: browserCaps.interactiveLogin,
+        headlessRefresh: browserCaps.headlessRefresh,
+        reason: browserCaps.reason,
+        candidates: browserCaps.candidates.map((c) => ({ kind: c.kind, label: c.label })),
+      },
+      python: {
+        available: pyInfo.available,
+        source: pyInfo.source,
+      },
+      startup: {
+        backend: startupBackend,
+        supported: startupBackend !== 'unsupported',
+      },
+    }
+  }
+  async startBrowserLogin(id: string, browser: BrowserChoice = 'auto') {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     const info = await this.protocol.getAccountInfo(id)
@@ -417,17 +465,41 @@ export class Fleet {
       throw new Error('该账号尚未通过独立浏览器登录，请先执行一次一键浏览器登录或手动导入 Cookie')
     }
     const eff = await this.proxyPrefs.resolveEffective(info.proxyMode, id)
-    const ok = await this.protocol.browser.headlessRefresh(id, eff.proxyUrl, async (cookie, expiresAt) => {
-      await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
-    })
-    if (!ok) {
-      await this.journal.ingest({
-        ...eventBase(id),
-        kind: 'connection',
-        connection: 'auth_required',
-        freshness: 'stale',
-      })
-      throw new Error('静默续期未获取到有效登录态（可能遇到验证码或已登出），请使用一键浏览器手动重登')
+    const refreshRes = await this.protocol.browser.headlessRefresh(
+      id,
+      eff.proxyUrl,
+      async (cookie, expiresAt) => {
+        await this.protocol.importCookie(id, { cookie }, 'browser', expiresAt)
+      },
+    )
+    if (refreshRes.status !== 'refreshed') {
+      if (refreshRes.status === 'auth_expired') {
+        await this.journal.ingest({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'auth_required',
+          freshness: 'stale',
+        })
+        const caps = this.protocol.browser.getCapabilities()
+        throw new Error(
+          caps.interactiveLogin
+            ? '静默续期未获取到有效登录态（可能遇到验证码或已登出），请使用一键浏览器手动重登'
+            : '静默续期未获取到有效登录态，请通过「手动粘贴 Cookie」重新导入登录态',
+        )
+      }
+      if (refreshRes.status === 'cooldown') {
+        throw new Error('静默续期冷却中，请稍后再试或直接手动粘贴 Cookie')
+      }
+      if (refreshRes.status === 'busy') {
+        throw new Error('该账号正在登录或续期中，请稍候')
+      }
+      if (refreshRes.status === 'unsupported') {
+        throw new Error(`当前环境不支持浏览器静默续期（${refreshRes.reason}），请手动粘贴 Cookie`)
+      }
+      if (refreshRes.status === 'no_profile') {
+        throw new Error('该账号尚未通过独立浏览器登录，请先一键登录或手动粘贴 Cookie')
+      }
+      throw new Error(`静默续期网络异常：${refreshRes.reason}`)
     }
     await this.journal.ingest({
       ...eventBase(id),
@@ -860,6 +932,7 @@ export class Fleet {
     this.subscriptions.forEach((c) => c.abort())
     await this.dispatch.close()
     await this.protocol.close()
+    this.prefs.vault.close?.()
     this.mock.close()
     this.hub.close()
     this.db.close()

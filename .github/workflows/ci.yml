@@ -8,7 +8,12 @@ on:
 
 jobs:
   verify:
-    runs-on: windows-latest
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -34,7 +39,70 @@ jobs:
         run: pnpm build
 
       - name: Run server test suite
+        env:
+          MUSE_TEST_REAL_BRIDGE: '0'
         run: pnpm test
 
       - name: Run 50-account stress gate
         run: pnpm stress
+
+      - name: Install Playwright Chromium (Linux with system deps)
+        if: runner.os == 'Linux'
+        run: pnpm --filter @muse/web exec playwright install --with-deps chromium
+
+      - name: Install Playwright Chromium (macOS / Windows)
+        if: runner.os != 'Linux'
+        run: pnpm --filter @muse/web exec playwright install chromium
+
+      - name: Run dual-mode UI Playwright smoke test
+        env:
+          MUSE_SMOKE_BROWSER: chromium
+        run: pnpm test:ui
+
+  sidecar:
+    name: Python Sidecar (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'pnpm'
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Provision isolated Python sidecar (.venv)
+        run: pnpm setup:python
+
+      - name: Build all workspaces
+        run: pnpm build
+
+      - name: Run server tests including real Python bridge ping
+        env:
+          MUSE_TEST_REAL_BRIDGE: '1'
+        run: pnpm --filter @muse/server test
+
+      - name: Verify cross-platform pilot check-env
+        env:
+          MUSE_VAULT_BACKEND: keyfile
+          MUSE_VAULT_KEY_FILE: ${{ runner.temp }}/muse-ci-vault.key
+          MUSE_DATA_DIR: ${{ runner.temp }}/muse-ci-data
+        run: pnpm pilot check-env

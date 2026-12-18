@@ -16,6 +16,7 @@ import type {
   ProxySettings,
   ProxyTestResult,
   Settings,
+  SystemCapabilities,
 } from '@muse/shared'
 import {
   api,
@@ -437,6 +438,8 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
   const { notify } = useFleet()
 
   const { data: proxyData } = useData<ProxySettings>('settings/proxy')
+  const { data: sysCaps } = useData<SystemCapabilities>('system/capabilities')
+  const vaultLabel = sysCaps?.vault.label ?? '本机安全凭据库'
   const { data: dispatchApi, refetch: refetchDispatchApi } = useData<DispatchApiStatus>('settings/dispatch-api')
   const [issuedDispatchToken, setIssuedDispatchToken] = useState<DispatchApiTokenResponse | null>(null)
   const [proxyMode, setProxyMode] = useState<ProxyMode>('direct')
@@ -719,7 +722,7 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
               value={key}
               placeholder={
                 settings.hasKey && form.baseUrl === settings.baseUrl
-                  ? '已通过 DPAPI 加密保存，留空保留'
+                  ? `已通过 ${vaultLabel} 加密保存，留空保留`
                   : '请输入 API Key（本地回环地址可留空）'
               }
               onChange={(e) => setKey(e.target.value)}
@@ -748,7 +751,7 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
 
           <small className="flex items-center gap-1.5">
             <UiIcon icon="lucide:shield-check" size={14} />
-            使用本机 Windows DPAPI 保护密钥；AI 仅用于问答、总结与分片拆解，严禁越权自动派单
+            使用 {vaultLabel} 保护本地密钥；AI 仅用于问答、总结与分片拆解，严禁越权自动派单
           </small>
 
           <div className="grid grid-cols-2 gap-2">
@@ -814,7 +817,7 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
                   </button>
                 </div>
                 <small className="block font-sans">
-                  仅展示一次，哈希已通过 Windows DPAPI 加密存储。
+                  仅展示一次，哈希已通过 {vaultLabel} 加密存储。
                 </small>
               </div>
             )}
@@ -918,7 +921,7 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
                 />
               </label>
               <label>
-                Clash 订阅链接（可选，DPAPI 加密保存）
+                Clash 订阅链接（可选，加密保存）
                 <div className="flex gap-2">
                   <input
                     className="flex-1"
@@ -1012,7 +1015,7 @@ export function Preferences({ settings, close }: { settings: Settings; close: ()
                   />
                 </label>
                 <label>
-                  密码（可选，DPAPI 加密）
+                  密码（可选，加密保存）
                   <input
                     type="password"
                     autoComplete="new-password"

@@ -1,7 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { accessSync, constants as fsConstants, existsSync } from 'node:fs'
+import { delimiter, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
+import { sanitizeChildEnv } from '../../vault/index.js'
 
 export class BridgeError extends Error {
   constructor(
@@ -30,17 +32,62 @@ interface PendingCall {
   timer: NodeJS.Timeout
 }
 
+function isExecutable(p: string): boolean {
+  if (!existsSync(p)) return false
+  if (process.platform === 'win32') return true
+  try {
+    accessSync(p, fsConstants.X_OK)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function findSystemPython(): string | null {
+  const names =
+    process.platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3', 'python']
+  const pathEnv = process.env.PATH ?? ''
+  for (const name of names) {
+    for (const dir of pathEnv.split(delimiter)) {
+      if (!dir) continue
+      const full = join(dir, name)
+      if (isExecutable(full)) return full
+    }
+  }
+  return null
+}
+
+export function detectPythonRuntime(): {
+  available: boolean
+  source: 'env' | 'venv' | 'system' | 'missing'
+  executable: string | null
+} {
+  const envBin = process.env.MUSE_PYTHON_BIN?.trim()
+  if (envBin) {
+    return isExecutable(envBin)
+      ? { available: true, source: 'env', executable: envBin }
+      : { available: false, source: 'missing', executable: envBin }
+  }
+  const winVenv = fileURLToPath(new URL('../../../python/.venv/Scripts/python.exe', import.meta.url))
+  const posixVenv3 = fileURLToPath(new URL('../../../python/.venv/bin/python3', import.meta.url))
+  const posixVenv = fileURLToPath(new URL('../../../python/.venv/bin/python', import.meta.url))
+  const ordered =
+    process.platform === 'win32'
+      ? [winVenv, posixVenv3, posixVenv]
+      : [posixVenv3, posixVenv, winVenv]
+
+  for (const c of ordered) {
+    if (isExecutable(c)) return { available: true, source: 'venv', executable: c }
+  }
+  const sys = findSystemPython()
+  if (sys) return { available: true, source: 'system', executable: sys }
+  return { available: false, source: 'missing', executable: null }
+}
+
 function resolvePythonBin(): string {
-  if (process.env.MUSE_PYTHON_BIN && existsSync(process.env.MUSE_PYTHON_BIN)) {
-    return process.env.MUSE_PYTHON_BIN
-  }
-  const candidates = [
-    fileURLToPath(new URL('../../../python/.venv/Scripts/python.exe', import.meta.url)),
-    fileURLToPath(new URL('../../../python/.venv/bin/python', import.meta.url)),
-  ]
-  for (const c of candidates) {
-    if (existsSync(c)) return c
-  }
+  const info = detectPythonRuntime()
+  if (info.executable && info.available) return info.executable
+  if (process.env.MUSE_PYTHON_BIN?.trim()) return process.env.MUSE_PYTHON_BIN.trim()
   return process.platform === 'win32' ? 'python' : 'python3'
 }
 
@@ -48,9 +95,18 @@ function resolveBridgeScript(): string {
   return fileURLToPath(new URL('../../../python/muse_bridge.py', import.meta.url))
 }
 
-function buildIsolatedEnv(proxyUrl: string): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { ...process.env }
-  for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) {
+export function buildIsolatedEnv(proxyUrl: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = sanitizeChildEnv(process.env)
+  for (const key of [
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'NO_PROXY',
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+    'no_proxy',
+  ]) {
     delete env[key]
   }
   env.PYTHONUTF8 = '1'
@@ -65,6 +121,52 @@ function buildIsolatedEnv(proxyUrl: string): NodeJS.ProcessEnv {
     env.all_proxy = proxyUrl
   }
   return env
+}
+
+const activeWorkers = new Set<ChildProcessWithoutNullStreams>()
+let exitHookRegistered = false
+
+function forceKillProcessTree(proc: ChildProcessWithoutNullStreams, signal: 'SIGTERM' | 'SIGKILL') {
+  const pid = proc.pid
+  if (!pid || proc.exitCode !== null) return
+  if (process.platform === 'win32') {
+    if (signal === 'SIGKILL') {
+      try {
+        spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          windowsHide: true,
+          stdio: 'ignore',
+        })
+      } catch {
+        try {
+          proc.kill()
+        } catch {}
+      }
+    } else {
+      try {
+        proc.kill()
+      } catch {}
+    }
+    return
+  }
+  try {
+    // Kill entire POSIX process group created via detached: true
+    process.kill(-pid, signal)
+  } catch {
+    try {
+      proc.kill(signal)
+    } catch {}
+  }
+}
+
+function registerExitHook() {
+  if (exitHookRegistered) return
+  exitHookRegistered = true
+  process.once('exit', () => {
+    for (const proc of activeWorkers) {
+      forceKillProcessTree(proc, 'SIGKILL')
+    }
+    activeWorkers.clear()
+  })
 }
 
 /**
@@ -90,12 +192,15 @@ class BucketWorker {
     if (!existsSync(this.scriptPath)) {
       throw new BridgeError('BRIDGE_MISSING', '未找到 Python 协议桥接脚本 muse_bridge.py')
     }
+    registerExitHook()
     const proc = spawn(this.pythonBin, [this.scriptPath], {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
       env: buildIsolatedEnv(this.proxyUrl),
     })
     this.proc = proc
+    activeWorkers.add(proc)
 
     const rl = createInterface({ input: proc.stdout })
     rl.on('line', (line) => {
@@ -123,22 +228,29 @@ class BucketWorker {
       // Suppress noisy third-party stderr to prevent secret leakage into server logs
     })
 
-    const failAll = (reason: string) => {
+    const failAll = (code: string, reason: string) => {
+      activeWorkers.delete(proc)
       for (const [id, item] of this.pending) {
         clearTimeout(item.timer)
-        item.reject(new BridgeError('BRIDGE_UNAVAILABLE', reason))
+        item.reject(new BridgeError(code, reason))
         this.pending.delete(id)
       }
       if (this.proc === proc) this.proc = null
     }
 
+    proc.stdin.on('error', () => {
+      failAll('BRIDGE_UNAVAILABLE', 'Python 协议桥接管道已断开（请检查 pnpm setup:python）')
+    })
+
     proc.once('error', (err) => {
+      const isMissing = (err as NodeJS.ErrnoException).code === 'ENOENT'
       failAll(
-        `无法启动 Python 协议桥接进程（请先运行 scripts/setup-muse-python.ps1）：${err.message}`,
+        isMissing ? 'PYTHON_NOT_FOUND' : 'BRIDGE_UNAVAILABLE',
+        `无法启动 Python 协议桥接进程（请先运行 pnpm setup:python）：${err.message}`,
       )
     })
     proc.once('exit', (code) => {
-      failAll(`协议桥接进程已退出 (code=${code ?? 'signal'})`)
+      failAll('BRIDGE_UNAVAILABLE', `协议桥接进程已退出 (code=${code ?? 'signal'})`)
     })
   }
 
@@ -172,24 +284,33 @@ class BucketWorker {
       item.reject(new BridgeError('BRIDGE_CLOSED', '协议桥接器已关闭'))
     }
     this.pending.clear()
-    if (!proc || proc.exitCode !== null) return
+    if (!proc || proc.exitCode !== null) {
+      if (proc) activeWorkers.delete(proc)
+      return
+    }
     await new Promise<void>((resolve) => {
-      const killTimer = setTimeout(() => {
-        try {
-          proc.kill('SIGKILL')
-        } catch {}
-        resolve()
-      }, 1500)
-      proc.once('exit', () => {
+      let done = false
+      const finish = () => {
+        if (done) return
+        done = true
+        clearTimeout(termTimer)
         clearTimeout(killTimer)
+        activeWorkers.delete(proc)
         resolve()
-      })
+      }
+      proc.once('close', finish)
+      proc.once('exit', finish)
+      const termTimer = setTimeout(() => {
+        if (process.platform !== 'win32') forceKillProcessTree(proc, 'SIGTERM')
+      }, 1500)
+      const killTimer = setTimeout(() => {
+        forceKillProcessTree(proc, 'SIGKILL')
+        setTimeout(finish, 250)
+      }, 2500)
       try {
         proc.stdin.end()
       } catch {
-        try {
-          proc.kill()
-        } catch {}
+        forceKillProcessTree(proc, 'SIGTERM')
       }
     })
   }
@@ -205,6 +326,7 @@ export class BridgePool implements BridgeTransport {
   private pythonBin: string
   private scriptPath: string
   private maxBuckets: number
+  private closed = false
 
   constructor(opts?: { pythonBin?: string; scriptPath?: string; maxBuckets?: number }) {
     this.pythonBin = opts?.pythonBin ?? resolvePythonBin()
@@ -213,12 +335,13 @@ export class BridgePool implements BridgeTransport {
   }
 
   private getWorker(proxyUrl: string): BucketWorker {
+    if (this.closed) throw new BridgeError('BRIDGE_CLOSED', '协议桥接池已关闭')
     const key = proxyUrl.trim()
     let worker = this.workers.get(key)
     if (worker) return worker
     if (this.workers.size >= this.maxBuckets) {
-      // Evict least-recently-used worker bucket
-      let oldestKey = ''
+      // Evict least-recently-used worker bucket (using null sentinel so direct key '' can be evicted too!)
+      let oldestKey: string | null = null
       let oldestTs = Infinity
       for (const [k, w] of this.workers) {
         if (w.lastUsedAt < oldestTs) {
@@ -226,7 +349,7 @@ export class BridgePool implements BridgeTransport {
           oldestKey = k
         }
       }
-      if (oldestKey !== '') {
+      if (oldestKey !== null) {
         const old = this.workers.get(oldestKey)
         this.workers.delete(oldestKey)
         void old?.close()
@@ -253,6 +376,7 @@ export class BridgePool implements BridgeTransport {
   }
 
   async closeAll(): Promise<void> {
+    this.closed = true
     const all = [...this.workers.values()]
     this.workers.clear()
     await Promise.all(all.map((w) => w.close()))

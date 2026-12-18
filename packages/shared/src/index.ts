@@ -435,8 +435,11 @@ export const ImportMuseCookie = z.object({
 })
 export type ImportMuseCookie = z.infer<typeof ImportMuseCookie>
 
+export const BrowserChoice = z.enum(['auto', 'chrome', 'edge', 'chromium', 'brave'])
+export type BrowserChoice = z.infer<typeof BrowserChoice>
+
 export const StartBrowserLogin = z.object({
-  browser: z.enum(['auto', 'chrome', 'edge']).default('auto'),
+  browser: BrowserChoice.default('auto'),
 })
 export type StartBrowserLogin = z.infer<typeof StartBrowserLogin>
 
@@ -458,8 +461,46 @@ export const ProtocolAccountInfo = z.object({
   effectiveProxyDisplay: z.string(),
   loginStatus: z.enum(['idle', 'launching', 'waiting_login', 'verifying', 'succeeded', 'failed']),
   loginMessage: z.string(),
+  browserLoginAvailable: z.boolean().optional(),
+  browserLoginReason: z.enum(['ok', 'headless', 'no_browser', 'custom_browser_invalid']).nullable().optional(),
+  availableBrowsers: z.array(z.enum(['chrome', 'edge', 'chromium', 'brave', 'custom'])).optional(),
 })
 export type ProtocolAccountInfo = z.infer<typeof ProtocolAccountInfo>
+
+export const SystemCapabilities = z.object({
+  platform: z.enum(['win32', 'darwin', 'linux', 'other']),
+  arch: z.string(),
+  nodeVersion: z.string(),
+  vault: z.object({
+    backend: z.enum(['dpapi', 'macos-keychain', 'secret-service', 'env', 'passphrase', 'keyfile', 'memory']),
+    label: z.string(),
+    securityLevel: z.enum(['user-bound', 'os-keychain', 'passphrase', 'env', 'file-0600', 'memory']),
+    available: z.boolean(),
+    detail: z.string().optional(),
+  }),
+  browser: z.object({
+    guiAvailable: z.boolean(),
+    installed: z.boolean(),
+    interactiveLogin: z.boolean(),
+    headlessRefresh: z.boolean(),
+    reason: z.enum(['ok', 'headless', 'no_browser', 'custom_browser_invalid']),
+    candidates: z.array(
+      z.object({
+        kind: z.enum(['chrome', 'edge', 'chromium', 'brave', 'custom']),
+        label: z.string(),
+      }),
+    ),
+  }),
+  python: z.object({
+    available: z.boolean(),
+    source: z.enum(['env', 'venv', 'system', 'missing']),
+  }),
+  startup: z.object({
+    backend: z.enum(['windows-startup', 'macos-launchd', 'linux-systemd-user', 'unsupported']),
+    supported: z.boolean(),
+  }),
+})
+export type SystemCapabilities = z.infer<typeof SystemCapabilities>
 
 export const ProtocolSession = z.object({
   sessionId: z.string(),

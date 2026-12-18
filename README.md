@@ -10,6 +10,7 @@
 
 *Lightweight Local Control Plane, 60fps Monochrome ACG Office Canvas, AI Orchestrator, REST Dispatch API & MCP Server for Managing 50+ Meta Muse Agents.*
 
+[![OS](https://img.shields.io/badge/OS-Windows%20%7C%20macOS%20%7C%20Linux-101010?style=flat-square)](docs/LOCAL.md)
 [![Node.js >= 22.17](https://img.shields.io/badge/Node.js-%E2%89%A522.17-101010?style=flat-square&logo=node.js&logoColor=white)](https://nodejs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-101010?style=flat-square&logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
 [![SQLite WAL](https://img.shields.io/badge/SQLite-WAL%20Built--in-101010?style=flat-square&logo=sqlite&logoColor=white)](https://nodejs.org/api/sqlite.html)
@@ -42,13 +43,14 @@
   - 公共区排他占位 + 5 大专属工作区 + 午睡咖啡区 + Sentinel 审批台 + 机房检修角 + 平滑分组推镜聚焦 + 屏幕空间清晰名牌与去重任务气泡。
 - **真实 Meta Muse (`muse.ai`) 原生接入**：
   - 独立 Python Sidecar（`muse-cli` + `curl_cffi`）按代理出口分桶隔离，支持全局 / 单账号 **直连 / Clash 订阅解析与节点选择 / 静态独享 IP**；
-  - 支持 Chrome / Edge 独立 Profile 扫码登录与手动 Cookie 导入，凭据通过 **Windows DPAPI (`CurrentUser`)** 加密落盘；
+  - 支持 Chrome / Edge / Chromium / Brave 独立 Profile 扫码登录与手动 Cookie 导入（无桌面 Linux VPS 自动切换 Cookie 导入模式）；
+  - 跨平台加密凭据保险库（AES-256-GCM 信封加密，主密钥自动托管于 **Windows DPAPI / macOS Keychain / Linux Secret Service**，Headless 服务器支持 `keyfile (0600)` / 环境变量 / `scrypt` 口令）；
   - 抽屉内建 **实时对话**（Markdown / 图片 / 支持 HTTP `Range` 的视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
 - **多模型 AI 支持与智能编排**：
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
   - 新建批次内置 **AI 拆解分片**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。
 - **受控外部任务分发接口（REST API + 12 工具 MCP Server）**：
-  - 签发 DPAPI 哈希保护的专属分发密钥，供外部脚本、n8n 或其他 AI 编排器调用 `POST /api/dispatch/submit`（支持 `dryRun` 预演、`[API]` 审计标记与单账号串行防重）；
+  - 签发本地加密保险库保护的专属分发密钥，供外部脚本、n8n 或其他 AI 编排器调用 `POST /api/dispatch/submit`（支持 `dryRun` 预演、`[API]` 审计标记与单账号串行防重）；
   - 内置标准 `stdio` MCP Server（12 工具）与定时巡检/自动日报归档。
 - **安全与合规边界**：
   - 真实账号与模拟账号严格隔离，严禁跨驱动混发；
@@ -59,14 +61,14 @@
 ## 快速开始
 
 ### 环境要求
-- **OS**：Windows 10 / 11（使用 DPAPI 保护本地凭据）
-- **Node.js**：`>= 22.17`（内置 `node:sqlite`，无需 C++ 编译工具链）
+- **OS**：**Windows 10/11**、**macOS 13+**（Apple Silicon & Intel）、**Linux**（Ubuntu / Debian / Fedora / Arch 桌面端及 Headless VPS）
+- **Node.js**：`>= 22.17`（内置 `node:sqlite`，全平台零 C++ 编译工具链）
 - **pnpm**：`10.x`
 - **Python 3.10+**（可选：仅接入真实 `muse.ai` 账号时需要）
 
 ### 1. 安装依赖并启动开发看板
 
-```powershell
+```bash
 pnpm install --frozen-lockfile
 pnpm dev
 ```
@@ -75,22 +77,30 @@ pnpm dev
 
 ### 2. 初始化真实 `muse.ai` Python Sidecar（可选）
 
-```powershell
+```bash
 pnpm setup:python
 ```
 
-脚本会在 `apps/server/python/.venv` 创建隔离虚拟环境并安装 `muse-cli` 与 `curl_cffi`，不会污染全局 Python。完成后即可在前端「新增账号 → 真实账号」中通过浏览器登录或导入 Cookie 接入真实 Muse。
+脚本会在 `apps/server/python/.venv` 自动创建隔离虚拟环境并安装 `muse-cli` 与 `curl_cffi`（支持 Windows / macOS / Linux），不会污染全局 Python。完成后即可在前端「新增账号 → 真实账号」中通过浏览器登录或导入 Cookie 接入真实 Muse。
 
-### 3. 单进程生产运行 & 开机自启
+### 3. 单进程生产运行 & 跨平台开机自启
 
-```powershell
+```bash
+# 一键构建、启动并自动打开浏览器
+pnpm launch
+
+# 或手动构建启动
 pnpm build
 pnpm start
-# 或注册当前用户 Windows 开机自启（无需管理员权限）
+
+# 注册 / 查看 / 卸载当前用户开机自启（无需管理员权限）
+# Windows: Startup 快捷方式 | macOS: LaunchAgents plist | Linux: systemd --user
 pnpm startup:install
+pnpm startup:status
+pnpm startup:uninstall
 ```
 
-生产界面与 API 统一监听 **`http://127.0.0.1:4317`**（仅回环地址）。
+生产界面与 API 统一监听 **`http://127.0.0.1:4317`**（仅回环地址）。若部署在无桌面 Linux VPS，推荐通过 SSH 隧道安全访问：`ssh -N -L 4317:127.0.0.1:4317 user@your-vps`。
 
 ---
 
@@ -135,7 +145,7 @@ muse/
 │   └── web/              # React 19 + Vite + Tailwind v4 黑白机能二次元实时看板
 ├── packages/
 │   └── shared/           # 前后端与 MCP 共享的 Zod Schema 与领域契约
-├── scripts/              # Python 环境初始化、一键启动与 Windows 开机自启脚本
+├── scripts/              # 跨平台 Node 脚本：Python 初始化、一键启动与 Win/macOS/Linux 自启管理
 ├── docs/                 # 架构设计文档与本地运维手册
 └── assets/               # 品牌图标与项目截图
 ```
@@ -144,9 +154,9 @@ muse/
 
 ## 升级迭代路线图 (Roadmap)
 
-- **`v0.1.0`（当前开源版）**：单进程控制面、真实 `muse.ai` Sidecar + 代理分桶、黑白双主题机能二次元前端、AI 多模型与分片拆解、受控分发 API + 12 工具 MCP Server。
-- **`v0.2.0`（跨平台与账号池增强）**：macOS / Linux 密钥链凭据适配（Keychain / Secret Service）、多代理订阅自动测速与故障转移、批次定时重复调度（Cron）。
-- **`v0.3.0`（多智能体协作编排）**：DAG 多阶段任务流水线（上游 Muse 产出自动作为下游输入）、Webhook 回调通知（飞书 / 钉钉 / Discord / Telegram）、产物全文检索与版本对比。
+- **`v0.1.0`**：单进程控制面、真实 `muse.ai` Sidecar + 代理分桶、黑白双主题机能二次元前端、AI 多模型与分片拆解、受控分发 API + 12 工具 MCP Server。
+- **`v0.2.0`（当前版 · 全平台原生支持）**：全面支持 **Windows / macOS / Linux（桌面 & Headless VPS）**；跨平台 AES-256-GCM 凭据保险库（DPAPI / Keychain / Secret Service / keyfile）；跨平台浏览器探测与 Headless 自动降级；Node 化统一脚本与 `launchd` / `systemd --user` / Startup 自启管理；3-OS GitHub Actions CI 全链路验证。
+- **`v0.3.0`（多智能体协作编排与代理增强）**：DAG 多阶段任务流水线（上游 Muse 产出自动作为下游输入）、多代理订阅自动测速与故障转移、Webhook 回调通知（飞书 / 钉钉 / Discord / Telegram）、产物全文检索与版本对比。
 - **`v1.0.0`（桌面端与生态）**：Tauri / Electron 轻量化托盘桌面安装包、插件化 Driver SDK、社区分享任务模板市场。
 
 ---

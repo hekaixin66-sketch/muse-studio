@@ -4,7 +4,9 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { DpapiVault, MemoryVault } from '../vault/index.js'
+import { LocalVault, MemoryVault } from '../vault/index.js'
+import { detectPythonRuntime } from '../drivers/muse/bridge.js'
+import { getBrowserCapabilities } from '../drivers/muse/browser.js'
 import { ProtocolDriver, ConnectorDriver } from '../drivers/adapters.js'
 import { MockDriver } from '../drivers/mock.js'
 
@@ -16,14 +18,26 @@ switch (command) {
       const db = new DatabaseSync(join(dir, 'pilot.db'))
       const mode = db.prepare('PRAGMA journal_mode=WAL').get()
       db.close()
-      const driver = new ProtocolDriver(new DpapiVault(dir))
+      const vaultA = new LocalVault(join(dir, 'vault'))
+      const driver = new ProtocolDriver(vaultA)
       await driver.saveAuthorizedSession('test', '授权试点')
-      const ok = (await new DpapiVault(dir).get('pilot-test')) === '授权试点'
+      const vaultB = new LocalVault(join(dir, 'vault'))
+      const ok = (await vaultB.get('pilot-test')) === '授权试点'
+      const vaultStatus = await vaultB.status()
+      vaultA.close()
+      vaultB.close()
       console.log({
         node: process.version,
         platform: process.platform,
+        arch: process.arch,
         sqlite: mode,
-        dpapiCurrentUser: ok,
+        vault: { ...vaultStatus, roundtrip: ok },
+        python: detectPythonRuntime(),
+        browser: {
+          guiAvailable: getBrowserCapabilities().guiAvailable,
+          installed: getBrowserCapabilities().installed,
+          reason: getBrowserCapabilities().reason,
+        },
       })
       if (!ok || mode?.journal_mode !== 'wal') process.exitCode = 1
     } finally {

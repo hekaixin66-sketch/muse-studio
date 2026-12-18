@@ -32,6 +32,7 @@ import { Fleet, type Options } from '../core/fleet.js'
 import { Master } from '../agent/master.js'
 import { BridgeError } from '../drivers/muse/bridge.js'
 import { parseClashSubscription } from '../drivers/muse/proxy.js'
+import { VaultError } from '../vault/index.js'
 
 const key = z.object({ id: z.string().min(1).max(128) })
 const query = z.object({ date: day.optional() })
@@ -128,6 +129,9 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     if (statusCode === 413 || code === 'FST_ERR_CTP_BODY_TOO_LARGE') {
       return reply.code(413).send({ error: '请求体超出大小限制' })
     }
+    if (error instanceof VaultError) {
+      return reply.code(error.status).send({ error: error.message, code: error.code })
+    }
     if (error instanceof BridgeError) {
       const httpCode = error.code === 'AUTH_EXPIRED' ? 401 : error.code === 'RATE_LIMITED' ? 429 : 400
       return reply.code(httpCode).send({ error: error.message, code: error.code })
@@ -137,7 +141,9 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
       safeErrors.has(message) ||
       message.startsWith('模型请求失败') ||
       message.startsWith('拉取 Clash 订阅失败') ||
-      message.startsWith('同时最多打开')
+      message.startsWith('同时最多打开') ||
+      message.startsWith('静默续期') ||
+      message.startsWith('当前环境不支持浏览器静默续期')
     const client = validation || known || !!statusCode
     reply
       .code(client ? 400 : 500)
@@ -343,6 +349,7 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
   app.post('/api/mock/approvals/:id', (req) =>
     fleet.decide(key.parse(req.params).id, Decision.parse(req.body).decision),
   )
+  app.get('/api/system/capabilities', () => fleet.getSystemCapabilities())
   app.get('/api/settings', async () => fleet.prefs.value)
   app.put('/api/settings', async (req) => {
     const value = await fleet.prefs.save(UpdateSettings.parse(req.body))

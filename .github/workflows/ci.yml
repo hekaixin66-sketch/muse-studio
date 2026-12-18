@@ -48,11 +48,11 @@ jobs:
 
       - name: Install Playwright Chromium (Linux with system deps)
         if: runner.os == 'Linux'
-        run: pnpm --filter @muse/web exec playwright install --with-deps chromium
+        run: pnpm exec playwright-core install --with-deps chromium
 
       - name: Install Playwright Chromium (macOS / Windows)
         if: runner.os != 'Linux'
-        run: pnpm --filter @muse/web exec playwright install chromium
+        run: pnpm exec playwright-core install chromium
 
       - name: Run dual-mode UI Playwright smoke test
         env:

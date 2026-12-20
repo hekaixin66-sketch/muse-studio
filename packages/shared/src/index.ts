@@ -292,10 +292,152 @@ export const ToolTraceEntry = z.object({
   summary: z.string(),
 })
 export type ToolTraceEntry = z.infer<typeof ToolTraceEntry>
+export const PromptTemplate = z.object({
+  id,
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(240).default(''),
+  category: z.enum(['system', 'persona', 'workflow', 'community', 'custom']).default('custom'),
+  content: z.string().trim().min(1).max(24000),
+  variables: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
+  sourceUrl: z.string().trim().max(512).optional(),
+  pinned: z.boolean().default(false),
+  builtin: z.boolean().default(false),
+  updatedAt: stamp,
+})
+export type PromptTemplate = z.infer<typeof PromptTemplate>
+export const CreatePromptTemplate = z.object({
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/)
+    .optional(),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(240).optional(),
+  category: z.enum(['system', 'persona', 'workflow', 'community', 'custom']).optional(),
+  content: z.string().trim().min(1).max(24000),
+  sourceUrl: z.string().trim().max(512).optional(),
+  pinned: z.boolean().optional(),
+})
+export type CreatePromptTemplate = z.infer<typeof CreatePromptTemplate>
+export const UpdatePromptTemplate = CreatePromptTemplate.partial()
+export type UpdatePromptTemplate = z.infer<typeof UpdatePromptTemplate>
+
+export const InjectPromptRequest = z.object({
+  templateId: id.optional(),
+  slug: z.string().trim().min(1).max(64).optional(),
+  variables: z.record(z.string().max(1000)).optional(),
+  customInstruction: z.string().trim().max(24000).optional(),
+  tag: z.string().max(32).optional(),
+  accountIds: z.array(id).min(1).max(500).optional(),
+  driver: DriverKind.optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  sessionId: z.string().trim().max(128).optional(),
+})
+export type InjectPromptRequest = z.infer<typeof InjectPromptRequest>
+
+export const AgentSkill = z.object({
+  id,
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().min(1).max(300),
+  triggers: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
+  instructions: z.string().trim().min(1).max(16000),
+  enabled: z.boolean().default(true),
+  builtin: z.boolean().default(false),
+  updatedAt: stamp,
+})
+export type AgentSkill = z.infer<typeof AgentSkill>
+export const CreateAgentSkill = z.object({
+  slug: z
+    .string()
+    .trim()
+    .regex(/^[a-z0-9][a-z0-9_-]{0,47}$/)
+    .optional(),
+  name: z.string().trim().min(1).max(80),
+  description: z.string().trim().min(1).max(300),
+  triggers: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
+  instructions: z.string().trim().min(1).max(16000),
+  enabled: z.boolean().optional(),
+})
+export type CreateAgentSkill = z.infer<typeof CreateAgentSkill>
+export const UpdateAgentSkill = CreateAgentSkill.partial()
+export type UpdateAgentSkill = z.infer<typeof UpdateAgentSkill>
+
+export const AgentNode = z.object({
+  id,
+  sessionId: id,
+  parentId: id.nullable(),
+  role: z.enum(['user', 'assistant', 'compact']),
+  content: z.string(),
+  toolTrace: z.array(ToolTraceEntry).optional(),
+  preview: BatchPreview.optional(),
+  progress: Progress.optional(),
+  batchId: id.optional(),
+  loadedSkills: z.array(z.string()).optional(),
+  appliedSteering: z.array(z.string()).optional(),
+  slashCommand: z.string().optional(),
+  label: z.string().max(80).optional(),
+  createdAt: stamp,
+})
+export type AgentNode = z.infer<typeof AgentNode>
+
+export const AgentSession = z.object({
+  id,
+  title: z.string().trim().min(1).max(100),
+  activeNodeId: id.nullable(),
+  nodeCount: count,
+  branchCount: count,
+  updatedAt: stamp,
+  createdAt: stamp,
+})
+export type AgentSession = z.infer<typeof AgentSession>
+
+export const CreateAgentSession = z.object({
+  title: z.string().trim().min(1).max(100).optional(),
+})
+export type CreateAgentSession = z.infer<typeof CreateAgentSession>
+
+export const UpdateAgentSession = z.object({
+  title: z.string().trim().min(1).max(100).optional(),
+  activeNodeId: id.nullable().optional(),
+})
+export type UpdateAgentSession = z.infer<typeof UpdateAgentSession>
+
+export const AgentTreeResponse = z.object({
+  session: AgentSession,
+  nodes: z.array(AgentNode),
+  activePath: z.array(AgentNode),
+  pendingSteering: z.array(z.string()),
+})
+export type AgentTreeResponse = z.infer<typeof AgentTreeResponse>
+
+export const SteerRequest = z.object({
+  note: z.string().trim().min(1).max(1000),
+})
+export type SteerRequest = z.infer<typeof SteerRequest>
+
+export const CompactSessionResponse = z.object({
+  session: AgentSession,
+  compactNode: AgentNode,
+  compactedCount: count,
+})
+export type CompactSessionResponse = z.infer<typeof CompactSessionResponse>
+
 export const ChatRequest = z.object({
   message: z.string().trim().min(1).max(4000),
   batchId: id.optional(),
   history: z.array(ChatHistoryItem).max(20).optional(),
+  sessionId: id.optional(),
+  parentNodeId: id.nullable().optional(),
+  activeSkills: z.array(z.string().trim().min(1).max(64)).max(8).optional(),
+  steeringNote: z.string().trim().min(1).max(1000).optional(),
 })
 export const ChatResponse = z.object({
   message: z.string(),
@@ -304,6 +446,12 @@ export const ChatResponse = z.object({
   report: BatchSummary.optional(),
   batchId: id.optional(),
   toolTrace: z.array(ToolTraceEntry).optional(),
+  sessionId: id.optional(),
+  nodeId: id.optional(),
+  parentNodeId: id.nullable().optional(),
+  loadedSkills: z.array(z.string()).optional(),
+  appliedSteering: z.array(z.string()).optional(),
+  slashCommand: z.string().optional(),
 })
 export type ChatResponse = z.infer<typeof ChatResponse>
 const validTimeOfDay = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/)
@@ -694,7 +842,7 @@ export const SSEEvent = z.discriminatedUnion('type', [
   z.object({ type: z.literal('heartbeat'), at: stamp }),
   z.object({
     type: z.literal('refresh'),
-    resource: z.enum(['batches', 'daily', 'settings', 'approvals', 'schedules']),
+    resource: z.enum(['batches', 'daily', 'settings', 'approvals', 'schedules', 'prompts', 'skills']),
   }),
 ])
 export type SSEEvent = z.infer<typeof SSEEvent>

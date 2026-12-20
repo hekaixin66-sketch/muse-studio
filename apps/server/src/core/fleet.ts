@@ -13,6 +13,7 @@ import type {
   DispatchSubmitResponse,
   DurableEvent,
   ImportMuseCookie,
+  InjectPromptRequest,
   ProtocolSendChat,
   SyncCursor,
   SystemCapabilities,
@@ -31,13 +32,16 @@ import {
 import { RealProtocolDriver } from '../drivers/muse/protocol.js'
 import { ProxyPreferences } from '../drivers/muse/proxy.js'
 import { LocalVault, Preferences, type Vault } from '../vault/index.js'
-import { ActivityEngine } from './activity.js'
+import { ActivityEngine, dateAt } from './activity.js'
 import { Dispatcher } from './dispatch.js'
 import { Hub, Journal } from './events.js'
 import { Registry } from './registry.js'
 import { backoff, GapDetector } from './recovery.js'
 import { Scheduler } from './scheduler.js'
 import { UploadStore } from './uploads.js'
+import { PromptTemplateStore, renderPromptContent } from './prompts.js'
+import { SkillStore } from './skills.js'
+import { AgentSessionStore } from './sessions.js'
 
 export type Options = {
   dir: string
@@ -53,6 +57,9 @@ export type Options = {
 export class Fleet {
   readonly db: Store
   readonly uploads: UploadStore
+  readonly prompts: PromptTemplateStore
+  readonly skills: SkillStore
+  readonly agentSessions: AgentSessionStore
   readonly prefs: Preferences
   readonly proxyPrefs: ProxyPreferences
   readonly mock: MockDriver
@@ -82,6 +89,9 @@ export class Fleet {
     this.connectorTimeoutMs = options.connectorTimeoutMs ?? 120_000
     this.db = new Store(join(dir, 'fleet.db'))
     this.uploads = new UploadStore(this.db, dir)
+    this.prompts = new PromptTemplateStore(this.db)
+    this.skills = new SkillStore(this.db)
+    this.agentSessions = new AgentSessionStore(this.db)
     this.prefs = new Preferences(join(dir, 'settings.json'), vault)
     this.proxyPrefs = new ProxyPreferences(dir, vault)
     this.mock = options.mock ?? new MockDriver(dir)
@@ -139,7 +149,11 @@ export class Fleet {
     await this.proxyPrefs.load()
     if (this.options.seed !== false)
       await this.db.write(() => this.registry.seed(this.journal, this.prefs.value.timezone), true)
-    await this.db.write(() => this.scheduler.seedDefaults(), true)
+    await this.db.write(() => {
+      this.scheduler.seedDefaults()
+      this.prompts.seedDefaults()
+      this.skills.seedDefaults()
+    }, true)
     await this.dispatch.recover()
 
     // Reset any stale persisted `online` protocol accounts before pumping queued tasks!
@@ -299,6 +313,50 @@ export class Fleet {
   }
   protocolSendChat(id: string, text: string, sessionId?: string) {
     return this.sendProtocolChat(id, { text, sessionId })
+  }
+  private resolvePrompt(input: InjectPromptRequest, accountName?: string) {
+    const key = input.templateId ?? input.slug
+    const template = key ? this.prompts.get(key) : undefined
+    const content = [template?.content, input.customInstruction].filter(Boolean).join('\n\n')
+    const rendered = renderPromptContent(content, {
+      date: dateAt(this.prefs.value.timezone),
+      ...(accountName ? { accountName } : {}),
+      ...input.variables,
+    }).trim()
+    if (!rendered) throw new Error('请选择提示词模板或填写自定义指令')
+    if (rendered.length > 24000) throw new Error('渲染后的提示词不能超过 24000 字符')
+    return { template, rendered }
+  }
+  async injectPromptToAccount(accountId: string, input: InjectPromptRequest) {
+    const account = this.registry.get(accountId)
+    const { template, rendered } = this.resolvePrompt(input, account.name)
+    const { sent, sessionId } = await this.sendProtocolChat(accountId, {
+      text: rendered,
+      sessionId: input.sessionId,
+    })
+    if (!sent) throw new Error('协议未确认提示词发送成功')
+    return {
+      ok: true,
+      accountId,
+      templateId: template?.id ?? null,
+      templateName: template?.name ?? '自定义指令',
+      renderedLength: rendered.length,
+      sessionId,
+    }
+  }
+  previewPromptInjection(input: InjectPromptRequest, includeConfirmToken = true) {
+    const { rendered } = this.resolvePrompt(input)
+    return this.dispatch.previewBatch(
+      {
+        instruction: rendered,
+        tag: input.tag,
+        accountIds: input.accountIds,
+        driver: input.driver,
+        limit: input.limit,
+        strategy: 'broadcast',
+      },
+      { includeConfirmToken, routePrefix: '[提示词注入] ' },
+    )
   }
   async sendProtocolChat(id: string, input: ProtocolSendChat) {
     const a = this.registry.get(id)

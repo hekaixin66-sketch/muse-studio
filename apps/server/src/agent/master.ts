@@ -1,17 +1,21 @@
 import type {
   Account,
   Activity,
+  AgentSkill,
   Approval,
   BatchPreview,
   BatchStatus,
   BatchSummary,
   ChatResponse,
+  CompactSessionResponse,
   ConnectionState,
   DriverKind,
   ExecutionState,
   FollowUpPlan,
   PlanBatchResult,
   Progress,
+  PromptTemplate,
+  ProtocolChatHistory,
   Schedule,
   TaskResult,
   ToolTraceEntry,
@@ -43,18 +47,25 @@ export const LLM_TOOL_ORDER: ToolName[] = [
   'restore_muse_auth',
   'tag_muse',
   'preview_batch',
+  'list_prompt_templates',
+  'preview_prompt_injection',
+  'list_skills',
+  'load_skill',
+  'read_muse_chat',
+  'cancel_muse_chat',
 ]
 export const LLM_ALLOWED_TOOLS = new Set<ToolName>(LLM_TOOL_ORDER)
 
 /** Tools whose results terminate the agent loop and render a rich card. */
 const RICH_TOOLS = new Set<ToolName>([
   'preview_batch',
+  'preview_prompt_injection',
   'get_batch_status',
   'collect_and_summarize',
   'suggest_followup_plan',
 ])
 
-const MAX_AGENT_ROUNDS = 3
+const MAX_AGENT_ROUNDS = 5
 const MAX_RECONCILE_BATCH = 10
 
 export type FleetSummary = {
@@ -83,6 +94,20 @@ export type ReconcileResult = {
 }
 
 type ChatHistoryItem = { role: 'user' | 'assistant'; content: string }
+
+type ChatOptions = {
+  sessionId?: string
+  parentNodeId?: string | null
+  activeSkills?: string[]
+  steeringNote?: string
+  persist?: boolean
+}
+
+type TurnContext = {
+  sessionId?: string
+  skills: Map<string, string>
+  steering: string[]
+}
 
 type AgentMessage = {
   role: string
@@ -144,6 +169,30 @@ export class Master {
   async call(name: string, args: unknown, opts?: { fromMcp?: boolean }) {
     const f = this.fleet
     switch (name) {
+      case 'list_prompt_templates':
+        tools.list_prompt_templates.schema.parse(args ?? {})
+        return f.prompts.list().map(({ content, ...template }) => template)
+      case 'preview_prompt_injection':
+        return f.previewPromptInjection(
+          tools.preview_prompt_injection.schema.parse(args),
+          !opts?.fromMcp,
+        )
+      case 'list_skills':
+        tools.list_skills.schema.parse(args ?? {})
+        return f.skills
+          .list()
+          .filter((s) => s.enabled)
+          .map(({ instructions, ...skill }) => skill)
+      case 'load_skill':
+        return this.loadSkill(tools.load_skill.schema.parse(args).slug)
+      case 'read_muse_chat': {
+        const { accountId, sessionId, limit } = tools.read_muse_chat.schema.parse(args)
+        return f.protocolChatHistory(accountId, sessionId, limit ?? 20)
+      }
+      case 'cancel_muse_chat': {
+        const { accountId, sessionId } = tools.cancel_muse_chat.schema.parse(args)
+        return f.protocolCancelChat(accountId, sessionId)
+      }
       case 'list_muses': {
         const parsed = tools.list_muses.schema.parse(args ?? {})
         let list = f.accounts()
@@ -204,6 +253,12 @@ export class Master {
       default:
         throw new Error('未知工具')
     }
+  }
+
+  private loadSkill(slug: string) {
+    const skill = this.fleet.skills.get(slug)
+    if (!skill.enabled) throw new Error('技能已停用')
+    return skill
   }
 
   private async reconcileMuse(input: {
@@ -362,6 +417,19 @@ export class Master {
       case 'list_muses':
         payload = (data as Account[]).map((a) => this.compactAccount(a))
         break
+      case 'read_muse_chat': {
+        const { sessionId, events } = data as ProtocolChatHistory
+        payload = {
+          sessionId,
+          events: events.map(({ seq, role, text, files }) => ({
+            seq,
+            role,
+            text,
+            files: files?.map((file) => file.name),
+          })),
+        }
+        break
+      }
       case 'get_muse_status':
       case 'restore_muse_auth':
       case 'tag_muse':
@@ -427,6 +495,7 @@ export class Master {
 
   private traceSummary(name: ToolName, res: ChatResponse): string {
     switch (name) {
+      case 'preview_prompt_injection':
       case 'preview_batch':
         return res.preview
           ? `已生成预览（${res.preview.targets.length} 个账号，待人工确认）`
@@ -446,6 +515,16 @@ export class Master {
 
   private summaryOf(name: ToolName, data: unknown): string {
     switch (name) {
+      case 'load_skill':
+        return '已加载技能 ' + (data as AgentSkill).slug
+      case 'list_prompt_templates':
+        return `共 ${(data as unknown[]).length} 个提示词模板`
+      case 'list_skills':
+        return `共 ${(data as unknown[]).length} 个可用技能`
+      case 'read_muse_chat':
+        return '已读取协议会话'
+      case 'cancel_muse_chat':
+        return '已请求停止生成'
       case 'get_fleet_summary': {
         const s = data as FleetSummary
         return `共 ${s.total} 个账号（真实协议 ${s.drivers.protocol} / Connector ${s.drivers.connector} / 模拟 ${s.drivers.mock}）`
@@ -560,8 +639,10 @@ export class Master {
     batchId: string | undefined,
     history: ChatHistoryItem[],
     toolDefs: unknown[],
+    context: TurnContext,
   ): Promise<ChatResponse | undefined> {
     const fleetSummaryText = this.fleetSummaryText(batchId)
+    const catalog = this.fleet.skills.buildSkillCatalogText()
     const messages: AgentMessage[] = [
       ...history.map((h) => ({ role: h.role, content: h.content })),
       { role: 'user', content: message },
@@ -571,7 +652,17 @@ export class Master {
     let lastContent: string | null = null
 
     for (let round = 0; round < MAX_AGENT_ROUNDS; round++) {
-      const step = await this.reports.llm.agentStep(messages, toolDefs, fleetSummaryText)
+      if (round > 0 && context.sessionId) {
+        context.steering.push(...this.fleet.agentSessions.drainSteering(context.sessionId))
+      }
+      const step = await this.reports.llm.agentStep(
+        messages,
+        toolDefs,
+        fleetSummaryText,
+        catalog,
+        [...context.skills.values()],
+        [...context.steering],
+      )
       if (step.content) lastContent = step.content
 
       if (!step.toolCalls.length) {
@@ -611,6 +702,10 @@ export class Master {
             return { ...presented, toolTrace: [...trace] }
           }
           const data = await this.call(name, args)
+          if (name === 'load_skill') {
+            const skill = data as AgentSkill
+            context.skills.set(skill.slug, skill.instructions)
+          }
           const formatted = this.formatTool(name, data)
           lastFormatted = formatted.message
           trace.push({ name, ok: true, summary: this.summaryOf(name, data) })
@@ -674,10 +769,168 @@ export class Master {
     return 'fallback'
   }
 
+  async compactSession(
+    sessionId: string,
+    fromNodeId?: string | null,
+    meta?: Pick<ChatResponse, 'slashCommand' | 'appliedSteering' | 'loadedSkills'>,
+  ): Promise<CompactSessionResponse> {
+    const sessions = this.fleet.agentSessions
+    const session = sessions.ensureSession(sessionId)
+    const parentId = fromNodeId === undefined ? session.activeNodeId : fromNodeId
+    const turns = sessions.getContextHistory(sessionId, parentId, session.nodeCount)
+    const content = await this.reports.llm.compactConversation(turns)
+    const compactNode = sessions.appendNode({
+      sessionId,
+      parentId,
+      role: 'compact',
+      content,
+      label: '会话记忆',
+      meta,
+    })
+    return { session: sessions.ensureSession(sessionId), compactNode, compactedCount: turns.length }
+  }
+
   async chat(
     message: string,
     batchId?: string,
-    history?: Array<{ role: 'user' | 'assistant'; content: string }>,
+    history: ChatHistoryItem[] = [],
+    opts: ChatOptions = {},
+  ): Promise<ChatResponse> {
+    const sessions = this.fleet.agentSessions
+    const command = message.startsWith('/') ? message.split(/\s+/, 1)[0] : undefined
+    const skills = new Map<string, string>()
+    for (const slug of opts.activeSkills ?? []) {
+      const skill = this.loadSkill(slug)
+      skills.set(skill.slug, skill.instructions)
+    }
+    if (opts.parentNodeId && !opts.sessionId) throw new Error('节点不属于当前会话')
+    const persist = opts.persist ?? Boolean(opts.sessionId || command === '/compact')
+    const session = persist ? sessions.ensureSession(opts.sessionId, message) : undefined
+    const parentId =
+      opts.parentNodeId === undefined ? (session?.activeNodeId ?? null) : opts.parentNodeId
+    if (session && (session.nodeCount || opts.parentNodeId !== undefined)) {
+      history = sessions.getContextHistory(session.id, parentId)
+    }
+    const steering = session ? sessions.drainSteering(session.id) : []
+    if (opts.steeringNote) steering.push(opts.steeringNote)
+    const context: TurnContext = { sessionId: session?.id, skills, steering }
+    const metadata = () => ({
+      ...(command ? { slashCommand: command } : {}),
+      ...(skills.size ? { loadedSkills: [...skills.keys()] } : {}),
+      ...(steering.length ? { appliedSteering: steering } : {}),
+    })
+
+    if (command === '/compact') {
+      if (!session) return { message: '请先选择要压缩的会话。', ...metadata() }
+      const { compactNode } = await this.compactSession(session.id, parentId, metadata())
+      return {
+        message: compactNode.content,
+        sessionId: session.id,
+        nodeId: compactNode.id,
+        parentNodeId: parentId,
+        ...metadata(),
+      }
+    }
+
+    const user =
+      session && sessions.appendNode({ sessionId: session.id, parentId, role: 'user', content: message })
+    const result = command
+      ? await this.slash(command, message.slice(command.length).trim(), batchId, history, context)
+      : await this.respond(message, batchId, history, context)
+    const response = { ...result, ...metadata() }
+    if (!user) return response
+    const node = sessions.appendNode({
+      sessionId: user.sessionId,
+      parentId: user.id,
+      role: 'assistant',
+      content: response.message,
+      meta: response,
+    })
+    return { ...response, sessionId: node.sessionId, nodeId: node.id, parentNodeId: node.parentId }
+  }
+
+  private async slash(
+    command: string,
+    args: string,
+    batchId: string | undefined,
+    history: ChatHistoryItem[],
+    context: TurnContext,
+  ): Promise<ChatResponse> {
+    if (command === '/help') {
+      return {
+        message: [
+          '/help 帮助 · /fleet 舰队概览 · /reconcile 对账过时账号 · /compact 压缩当前分支',
+          '/skill <技能> [任务] 加载技能 · /inject <模板> [驱动] [tag=标签] [补充说明] 预览注入',
+          '模板快捷命令：' +
+            this.fleet.prompts
+              .list()
+              .map((t) => '/' + t.slug)
+              .join('、'),
+          '可用技能：' +
+            this.fleet.skills
+              .list()
+              .filter((s) => s.enabled)
+              .map((s) => s.slug)
+              .join('、'),
+        ].join('\n'),
+      }
+    }
+    if (command === '/fleet' || command === '/reconcile') {
+      const name = command === '/fleet' ? 'get_fleet_summary' : 'reconcile_muse'
+      const data = await this.call(name, name === 'reconcile_muse' ? { staleOnly: true } : {})
+      return {
+        ...this.formatTool(name, data),
+        toolTrace: [{ name, ok: true, summary: this.summaryOf(name, data) }],
+      }
+    }
+    const first = args.split(/\s+/, 1)[0]
+    const rest = args.slice(first.length).trim()
+    if (command === '/skill') {
+      const skill = this.fleet.skills.list().find((s) => s.slug === first && s.enabled)
+      if (!skill) return { message: '未找到可用技能。输入 /help 查看技能列表。' }
+      context.skills.set(skill.slug, skill.instructions)
+      return rest ? this.respond(rest, batchId, history, context) : this.formatTool('load_skill', skill)
+    }
+    const slug = command === '/inject' ? first : command.slice(1)
+    if (!this.fleet.prompts.list().some((t) => t.slug === slug)) {
+      return { message: '未找到命令或模板。输入 /help 查看可用命令和模板。' }
+    }
+    let note = command === '/inject' ? rest : args
+    let driver: DriverKind | undefined
+    let tag: string | undefined
+    const tags = this.summary().tags
+    while (note) {
+      const token = note.split(/\s+/, 1)[0]
+      const driverHint = token.match(
+        /^(?:driver[=:])?(mock|protocol|connector|模拟|真实协议|真实|协议|连接器)$/i,
+      )
+      const tagHint = token.match(/^(?:tag[=:]|#|标签[=:：])(.+)$/)
+      if (driverHint && !driver) driver = detectDriver(driverHint[1])
+      else if (!tag && (tagHint || tags.includes(token))) tag = tagHint?.[1] ?? token
+      else break
+      note = note.slice(token.length).trim()
+    }
+    const name = 'preview_prompt_injection'
+    try {
+      const card = await this.present(name, { slug, driver, tag, customInstruction: note || undefined })
+      return { ...card, toolTrace: [{ name, ok: true, summary: this.traceSummary(name, card) }] }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : ''
+      if (/混合派发|明确选择派发范围/.test(reason)) {
+        return {
+          message: `不同驱动不能混合派发。请明确选择派发范围，例如 /inject ${slug} mock、/inject ${slug} protocol 或 /inject ${slug} connector。`,
+        }
+      }
+      if (reason.startsWith('没有可用的')) return { message: reason + '，请检查驱动、标签和在线状态。' }
+      throw err
+    }
+  }
+
+  private async respond(
+    message: string,
+    batchId: string | undefined,
+    history: ChatHistoryItem[],
+    context: TurnContext,
   ): Promise<ChatResponse> {
     const local = this.local(message, batchId)
     if (this.fleet.prefs.value.enabled) {
@@ -699,7 +952,7 @@ export class Master {
           const legacy = await this.chatWithLegacyIntent(message, batchId, toolDefs)
           if (legacy !== 'fallback') return legacy
         } else {
-          const result = await this.runAgentLoop(message, batchId, history ?? [], toolDefs)
+          const result = await this.runAgentLoop(message, batchId, history, toolDefs, context)
           if (result) return result
         }
       } catch (err) {
@@ -746,6 +999,31 @@ export class Master {
 
   private formatTool(name: ToolName, data: unknown): ChatResponse {
     switch (name) {
+      case 'list_prompt_templates':
+        return {
+          message:
+            (data as PromptTemplate[]).map((t) => `/${t.slug} · ${t.name}`).join('\n') || '暂无模板',
+        }
+      case 'list_skills':
+        return {
+          message:
+            (data as AgentSkill[]).map((s) => `${s.slug} · ${s.name}`).join('\n') || '暂无可用技能',
+        }
+      case 'load_skill': {
+        const skill = data as AgentSkill
+        return {
+          message: `已加载技能 ${skill.slug} · ${skill.name}\n${skill.description}`,
+          loadedSkills: [skill.slug],
+        }
+      }
+      case 'read_muse_chat': {
+        const { events } = data as ProtocolChatHistory
+        const lines = events.map((e) => `${e.role}：${e.text || e.card?.title || '（附件）'}`)
+        return { message: lines.join('\n') || '暂无会话消息。' }
+      }
+      case 'cancel_muse_chat':
+        return { message: '已请求停止生成。' }
+      case 'preview_prompt_injection':
       case 'preview_batch':
         return {
           message: '已冻结目标账号，请核对指令和范围后确认。',

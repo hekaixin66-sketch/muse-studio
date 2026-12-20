@@ -10,11 +10,15 @@ import {
   ConfirmBatch,
   ConnectorReport,
   CreateAccount,
+  CreateAgentSession,
+  CreateAgentSkill,
+  CreatePromptTemplate,
   CreateSchedule,
   day,
   Decision,
   DispatchSubmitRequest,
   ImportMuseCookie,
+  InjectPromptRequest,
   LlmModelsRequest,
   LlmTestRequest,
   PlanBatchRequest,
@@ -23,7 +27,11 @@ import {
   ProtocolSendChat,
   ProxyTestRequest,
   StartBrowserLogin,
+  SteerRequest,
   Tags,
+  UpdateAgentSession,
+  UpdateAgentSkill,
+  UpdatePromptTemplate,
   UpdateProxySettings,
   UpdateSchedule,
   UpdateSettings,
@@ -48,8 +56,23 @@ function decodeHeader(value: string | string[] | undefined) {
 
 const key = z.object({ id: z.string().min(1).max(128) })
 const query = z.object({ date: day.optional() })
-const notFoundErrors = new Set(['账号不存在', '批次不存在', '任务不存在', '定时任务不存在'])
+const notFoundErrors = new Set([
+  '账号不存在',
+  '批次不存在',
+  '任务不存在',
+  '定时任务不存在',
+  '提示词模板不存在',
+  '技能不存在',
+  '主控会话不存在',
+])
 const safeErrors = new Set([
+  '提示词模板短名已被使用',
+  '技能短名已被使用',
+  '技能已停用',
+  '节点不属于当前会话',
+  '请选择提示词模板或填写自定义指令',
+  '渲染后的提示词不能超过 24000 字符',
+  '协议未确认提示词发送成功',
   '账号不存在',
   '批次不存在',
   '任务不存在',
@@ -436,9 +459,80 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     const secret = await fleet.proxyPrefs.getClashSecret()
     return parseClashSubscription(subUrl, fleet.proxyPrefs.value.clashApiUrl, secret)
   })
-  app.post('/api/agent/chat', (req) => {
-    const { message, batchId, history } = ChatRequest.parse(req.body)
-    return master.chat(message, batchId, history)
+  const promptBody = { bodyLimit: 256 * 1024 }
+  app.get('/api/prompts', () => fleet.prompts.list())
+  app.post('/api/prompts', promptBody, (req) => {
+    const template = fleet.prompts.create(CreatePromptTemplate.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'prompts' })
+    return template
+  })
+  app.patch('/api/prompts/:id', promptBody, (req) => {
+    const template = fleet.prompts.update(key.parse(req.params).id, UpdatePromptTemplate.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'prompts' })
+    return template
+  })
+  app.delete('/api/prompts/:id', (req) => {
+    fleet.prompts.remove(key.parse(req.params).id)
+    fleet.hub.emit({ type: 'refresh', resource: 'prompts' })
+    return { ok: true }
+  })
+  app.post('/api/prompts/:id/preview-inject', promptBody, (req) =>
+    fleet.previewPromptInjection({
+      ...InjectPromptRequest.parse(req.body ?? {}),
+      templateId: key.parse(req.params).id,
+    }),
+  )
+  app.post('/api/accounts/:id/protocol/inject', promptBody, (req) =>
+    fleet.injectPromptToAccount(key.parse(req.params).id, InjectPromptRequest.parse(req.body ?? {})),
+  )
+  app.get('/api/skills', () => fleet.skills.list())
+  app.post('/api/skills', promptBody, (req) => {
+    const skill = fleet.skills.create(CreateAgentSkill.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'skills' })
+    return skill
+  })
+  app.patch('/api/skills/:id', promptBody, (req) => {
+    const skill = fleet.skills.update(key.parse(req.params).id, UpdateAgentSkill.parse(req.body))
+    fleet.hub.emit({ type: 'refresh', resource: 'skills' })
+    return skill
+  })
+  app.delete('/api/skills/:id', (req) => {
+    fleet.skills.remove(key.parse(req.params).id)
+    fleet.hub.emit({ type: 'refresh', resource: 'skills' })
+    return { ok: true }
+  })
+  const sessions = fleet.agentSessions
+  app.get('/api/agent/sessions', () => sessions.listSessions())
+  app.post('/api/agent/sessions', (req) =>
+    sessions.createSession(CreateAgentSession.parse(req.body ?? {}).title),
+  )
+  app.get('/api/agent/sessions/:id/tree', (req) => sessions.getTree(key.parse(req.params).id))
+  app.patch('/api/agent/sessions/:id', (req) =>
+    sessions.updateSession(key.parse(req.params).id, UpdateAgentSession.parse(req.body ?? {})),
+  )
+  app.delete('/api/agent/sessions/:id', (req) => {
+    sessions.deleteSession(key.parse(req.params).id)
+    return { ok: true }
+  })
+  app.post('/api/agent/sessions/:id/steer', (req) => {
+    const pendingSteering = sessions.pushSteering(
+      key.parse(req.params).id,
+      SteerRequest.parse(req.body).note,
+    )
+    return { ok: true, pendingSteering }
+  })
+  app.post('/api/agent/sessions/:id/compact', (req) => master.compactSession(key.parse(req.params).id))
+  app.get('/api/agent/sessions/:id/export', (req, reply) => {
+    const id = key.parse(req.params).id
+    const markdown = sessions.exportMarkdown(id)
+    return reply
+      .type('text/markdown; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="muse-${id}.md"`)
+      .send(markdown)
+  })
+  app.post('/api/agent/chat', promptBody, (req) => {
+    const { message, batchId, history, ...options } = ChatRequest.parse(req.body)
+    return master.chat(message, batchId, history, { ...options, persist: true })
   })
   app.post('/api/tools/:id', (req) => master.call(key.parse(req.params).id, req.body, { fromMcp: true }))
   const root = fileURLToPath(new URL('../../../web/dist/', import.meta.url))

@@ -46,9 +46,10 @@
   - 支持 Chrome / Edge / Chromium / Brave 独立 Profile 扫码登录与手动 Cookie 导入（无桌面 Linux VPS 自动切换 Cookie 导入模式）；
   - 跨平台加密凭据保险库（AES-256-GCM 信封加密，主密钥自动托管于 **Windows DPAPI / macOS Keychain / Linux Secret Service**，Headless 服务器支持 `keyfile (0600)` / 环境变量 / `scrypt` 口令）；
   - 抽屉内建 **实时双向多媒体对话**（支持向 Muse 发送图片/文件/视频、剪贴板粘贴与拖拽上传、批量派单附带多媒体附件；支持 Markdown / 图片 / HTTP `Range` 视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
-- **多模型 AI 支持与智能编排**：
+- **多模型 AI 支持与 Pi 风格舰队主控智能体**：
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
-  - 新建批次内置 **AI 拆解分片**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。
+  - 参考 **Pi Agent** 设计：支持 **一键提示词注入中心**（单号直注 / 全舰队批量注入 / `/模板别名` 快捷触发）、**按需加载 Skills 技能库**、**SQLite 持久化会话树与任意节点分叉 (`/tree` & Fork)**、**`/compact` 上下文压缩导出**与**运行中 Steering 实时纠偏**；
+  - 新建批次内置 **AI 拆解分片（最高 50 路）**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。
 - **受控外部任务分发接口（REST API + 12 工具 MCP Server）**：
   - 签发本地加密保险库保护的专属分发密钥，供外部脚本、n8n 或其他 AI 编排器调用 `POST /api/dispatch/submit`（支持 `dryRun` 预演、`[API]` 审计标记与单账号串行防重）；
   - 内置标准 `stdio` MCP Server（12 工具）与定时巡检/自动日报归档。

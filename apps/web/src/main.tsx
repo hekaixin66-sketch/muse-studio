@@ -31,6 +31,7 @@ import { Overview } from './overview'
 import { AccountDrawer, Wall } from './now'
 import { Approvals, Batches, Today } from './views'
 import { AssistantDock, CommandPalette, NewAccount, NewBatch, Preferences } from './panels'
+import { PromptSkillHub } from './promptHub'
 import './style.css'
 
 const pages = [
@@ -52,7 +53,7 @@ function App() {
   const [batch, setBatch] = useState('')
   const [task, setTask] = useState('')
   const [selected, setSelected] = useState<{ id: string; date?: string } | null>(null)
-  const [modal, setModal] = useState<'' | 'new' | 'prefs' | 'account' | 'cmd'>('')
+  const [modal, setModal] = useState<'' | 'new' | 'prefs' | 'account' | 'cmd' | 'prompts'>('')
   const [batchDraft, setBatchDraft] = useState<BatchDraft | undefined>(undefined)
   const [agentOpen, setAgentOpen] = useState(false)
   const [live, setLive] = useState(false)
@@ -292,6 +293,16 @@ function App() {
             <span>{theme === 'dark' ? '黑曜' : '极白'}</span>
           </button>
 
+          <button
+            className="theme-toggle"
+            aria-label="提示词注入与技能库"
+            title="一键提示词注入与 Agent Skills 技能库"
+            onClick={() => setModal('prompts')}
+          >
+            <UiIcon icon="lucide:sparkles" size={13} />
+            <span className="hidden sm:inline">提示词</span>
+          </button>
+
           <button className="primary" onClick={() => openNewBatch()}>
             <UiIcon icon="lucide:plus" size={14} />
             新建批次
@@ -341,10 +352,12 @@ function App() {
           setExpanded={setAgentOpen}
           batchId={page === 2 ? batch || undefined : undefined}
           contextLabel={contextLabel}
+          openPromptHub={() => setModal('prompts')}
         />
       </div>
 
       {modal === 'cmd' && <CommandPalette close={() => setModal('')} />}
+      {modal === 'prompts' && <PromptSkillHub close={() => setModal('')} />}
       {modal === 'new' && (
         <NewBatch
           draft={batchDraft}

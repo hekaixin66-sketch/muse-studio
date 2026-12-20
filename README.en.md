@@ -44,8 +44,9 @@
   - Isolated Chrome / Edge / Chromium / Brave profile login & manual Cookie import (headless Linux servers automatically prioritize Cookie import);
   - Cross-platform encrypted credential vault (AES-256-GCM envelope backed by **Windows DPAPI / macOS Keychain / Linux Secret Service**, plus `keyfile (0600)` / env key / `scrypt` passphrase for headless VPS);
   - Built-in **Two-Way Multimodal Live Chat & Batch Attachments** (send images, files, and videos up to 50 MiB to single Muses via picker/paste/drag-drop or broadcast across batches; render Markdown, images, HTTP `Range` video, audio, strictly sandboxed HTML previews) and **VM Live Browser Viewer**.
-- **Multi-Provider AI & Smart Orchestration**:
-  - One-click presets for **OpenAI / DeepSeek / SiliconFlow / OpenRouter / local Ollama (no API key required)**, proxy-routed LLM calls, model listing, connection diagnostics, and **AI Shard Batch Planner** (`POST /api/batches/plan`);
+- **Multi-Provider AI & Pi-Style Master Fleet Agent**:
+  - One-click presets for **OpenAI / DeepSeek / SiliconFlow / OpenRouter / local Ollama (no API key required)**, proxy-routed LLM calls, model listing, connection diagnostics, and **AI Shard Batch Planner** (up to 50 shards via `POST /api/batches/plan`);
+  - **Pi-Agent-Inspired Control Deck**: **One-Click Prompt Injection Hub** (single-Muse & fleet-wide injection + `/<slug>` slash templates), progressive-disclosure **Skills** (`load_skill`), persistent SQLite **Session Tree & Branch Forking** (`/tree`, `/compact`, `.md` export), and mid-flight **Steering** course-correction;
   - Supports **Broadcast**, **Sharded Map-Reduce (`{{item}}`)**, and **Least-Busy Load Balancing**, plus deterministic SQL metrics paired with 10-way hierarchical batch summarization.
 - **Controlled External Task Dispatch (REST API + 12-Tool MCP Server)**:
   - Issue vault-protected `md_...` Dispatch API keys for external scripts, n8n, or orchestrators to call `POST /api/dispatch/submit` (`dryRun` preview, `[API]` audit prefix, single-task-per-account queue);

@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useMutation } from '@tanstack/react-query'
+import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   Account,
+  AgentNode,
+  AgentSession,
+  AgentSkill,
+  AgentTreeResponse,
   BatchPreview,
   ChatResponse,
   ClashSubscriptionParseResult,
+  CompactSessionResponse,
   DispatchApiStatus,
   DispatchApiTokenResponse,
   DispatchStrategy,
@@ -12,6 +17,7 @@ import type {
   LlmModelsResult,
   LlmTestResult,
   PlanBatchResult,
+  PromptTemplate,
   ProxyMode,
   ProxySettings,
   ProxyTestResult,
@@ -36,7 +42,7 @@ import {
   type BatchDraft,
 } from './common'
 
-function Preview({ plan, done }: { plan: BatchPreview; done?: () => void }) {
+export function Preview({ plan, done }: { plan: BatchPreview; done?: () => void }) {
   const { accounts, openBatch, now } = useFleet()
   const dispatch = useMutation({
     mutationFn: () =>
@@ -1324,99 +1330,248 @@ export function CommandPalette({ close }: { close: () => void }) {
   )
 }
 
-type Message = ChatResponse & { user?: boolean }
-
-const AGENT_CHAT_STORAGE_KEY = 'muse-studio-agent-chat'
-
-function loadAgentMessages(): Message[] {
-  try {
-    const raw = sessionStorage.getItem(AGENT_CHAT_STORAGE_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return []
-    return parsed.filter(
-      (m): m is Message => Boolean(m) && typeof m === 'object' && typeof m.message === 'string',
-    )
-  } catch {
-    return []
-  }
+type DisplayMessage = {
+  id: string
+  user?: boolean
+  compact?: boolean
+  message: string
+  toolTrace?: ChatResponse['toolTrace']
+  preview?: BatchPreview
+  progress?: ChatResponse['progress']
+  report?: ChatResponse['report']
+  batchId?: string
+  loadedSkills?: string[]
+  appliedSteering?: string[]
+  slashCommand?: string
+  nodeId?: string
 }
+
+const SLASH_BUILTINS = [
+  { cmd: '/fleet', desc: '查看按驱动分组的舰队总览' },
+  { cmd: '/reconcile', desc: '立即对异常/过期账号执行状态对账' },
+  { cmd: '/compact', desc: '压缩当前会话上下文为记忆检查点' },
+  { cmd: '/inject ', desc: '一键生成指定提示词模板的批量注入预览' },
+  { cmd: '/skill ', desc: '按需加载并激活一个 Pi Agent 技能' },
+  { cmd: '/help', desc: '显示全部斜杠命令、模板与技能别名' },
+]
 
 export function AssistantDock({
   expanded,
   setExpanded,
   batchId,
   contextLabel,
+  openPromptHub,
 }: {
   expanded: boolean
   setExpanded: (v: boolean) => void
   batchId?: string
   contextLabel: string
+  openPromptHub?: () => void
 }) {
-  const [messages, setMessages] = useState<Message[]>(loadAgentMessages)
+  const [sessionId, setSessionId] = useState('')
+  const [forkParentId, setForkParentId] = useState<string | null>(null)
+  const [treeOpen, setTreeOpen] = useState(false)
+  const [pinnedSkills, setPinnedSkills] = useState<string[]>([])
+  const [pendingUserMsg, setPendingUserMsg] = useState<string | null>(null)
+  const [localError, setLocalError] = useState<string | null>(null)
   const [text, setText] = useState('')
-  const { accounts, settings, openBatch } = useFleet()
+  const { accounts, settings, openBatch, notify } = useFleet()
   const list = useRef<HTMLDivElement>(null)
-  const epochRef = useRef(0)
+
+  const { data: sessions = [], refetch: refetchSessions } = useQuery<AgentSession[]>({
+    queryKey: ['agent/sessions'],
+    queryFn: () => api<AgentSession[]>('agent/sessions'),
+    staleTime: 5000,
+    retry: false,
+  })
 
   useEffect(() => {
-    try {
-      if (messages.length === 0) sessionStorage.removeItem(AGENT_CHAT_STORAGE_KEY)
-      else sessionStorage.setItem(AGENT_CHAT_STORAGE_KEY, JSON.stringify(messages.slice(-80)))
-    } catch {
-      // ignore storage quota / privacy mode errors
+    if (!sessionId && sessions.length > 0) {
+      setSessionId(sessions[0].id)
+    } else if (sessionId && sessions.length > 0 && !sessions.some((s) => s.id === sessionId)) {
+      setSessionId(sessions[0].id)
     }
-  }, [messages])
+  }, [sessions, sessionId])
+
+  const { data: treeData, refetch: refetchTree } = useQuery<AgentTreeResponse>({
+    queryKey: ['agent/sessions', sessionId, 'tree'],
+    queryFn: () => api<AgentTreeResponse>('agent/sessions/' + encodeURIComponent(sessionId) + '/tree'),
+    enabled: Boolean(sessionId),
+    staleTime: 2000,
+    retry: false,
+  })
+
+  const { data: prompts = [] } = useQuery<PromptTemplate[]>({
+    queryKey: ['prompts'],
+    queryFn: () => api<PromptTemplate[]>('prompts'),
+    enabled: expanded,
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  const { data: skills = [] } = useQuery<AgentSkill[]>({
+    queryKey: ['skills'],
+    queryFn: () => api<AgentSkill[]>('skills'),
+    enabled: expanded,
+    staleTime: 15_000,
+    retry: false,
+  })
+
+  const enabledSkills = useMemo(() => skills.filter((s) => s.enabled), [skills])
+
+  const createSession = useMutation({
+    mutationFn: (title?: string) => api<AgentSession>('agent/sessions', title ? { title } : {}),
+    onSuccess: (s) => {
+      setSessionId(s.id)
+      setForkParentId(null)
+      setTreeOpen(false)
+      void refetchSessions()
+    },
+  })
+
+  const switchLeaf = useMutation({
+    mutationFn: (nodeId: string) =>
+      api<AgentSession>(
+        'agent/sessions/' + encodeURIComponent(sessionId),
+        { activeNodeId: nodeId },
+        'PATCH',
+      ),
+    onSuccess: () => {
+      setForkParentId(null)
+      void refetchTree()
+      void refetchSessions()
+    },
+  })
+
+  const compactSess = useMutation({
+    mutationFn: () =>
+      api<CompactSessionResponse>('agent/sessions/' + encodeURIComponent(sessionId) + '/compact', {}),
+    onSuccess: (res) => {
+      notify(`已压缩 ${res.compactedCount} 条历史记录为检查点`)
+      void refetchTree()
+      void refetchSessions()
+    },
+  })
+
+  const steerMut = useMutation({
+    mutationFn: (note: string) =>
+      api<{ ok: boolean; pendingSteering: string[] }>(
+        'agent/sessions/' + encodeURIComponent(sessionId) + '/steer',
+        { note },
+      ),
+    onSuccess: () => {
+      setText('')
+      notify('已插入运行中纠偏指令，将在下一轮生效')
+      void refetchTree()
+    },
+  })
 
   const chat = useMutation({
     mutationFn: (vars: {
       message: string
-      history: Array<{ role: 'user' | 'assistant'; content: string }>
-      epoch: number
+      sid?: string
+      parentNodeId?: string | null
+      activeSkills?: string[]
     }) =>
       api<ChatResponse>('agent/chat', {
         message: vars.message,
         ...(batchId ? { batchId } : {}),
-        ...(vars.history.length ? { history: vars.history } : {}),
+        ...(vars.sid ? { sessionId: vars.sid } : {}),
+        ...(vars.parentNodeId !== undefined ? { parentNodeId: vars.parentNodeId } : {}),
+        ...(vars.activeSkills?.length ? { activeSkills: vars.activeSkills } : {}),
       }),
-    onSuccess: (response, vars) => {
-      if (vars.epoch !== epochRef.current) return
-      setMessages((m) => [...m, response])
+    onSuccess: (response) => {
+      setPendingUserMsg(null)
+      setLocalError(null)
+      setForkParentId(null)
+      if (response.sessionId && response.sessionId !== sessionId) {
+        setSessionId(response.sessionId)
+      }
+      void refetchSessions()
+      if (response.sessionId || sessionId) {
+        void client.invalidateQueries({ queryKey: ['agent/sessions'] })
+      }
     },
-    onError: (err, vars) => {
-      if (vars.epoch !== epochRef.current) return
-      setMessages((m) => [...m, { message: err.message }])
+    onError: (err) => {
+      setPendingUserMsg(null)
+      setLocalError(err.message)
     },
   })
 
-  function send(value: string) {
-    if (!value.trim() || chat.isPending) return
-    setExpanded(true)
-    const history = messages
-      .filter((m) => m.message.trim().length > 0)
-      .slice(-10)
-      .map((m) => ({
-        role: m.user ? ('user' as const) : ('assistant' as const),
-        content: m.message.slice(0, 2000),
-      }))
-    setMessages((m) => [...m, { user: true, message: value }])
-    setText('')
-    chat.mutate({ message: value, history, epoch: epochRef.current })
-  }
-
-  function clearChat() {
-    epochRef.current++
-    setMessages([])
-    try {
-      sessionStorage.removeItem(AGENT_CHAT_STORAGE_KEY)
-    } catch {
-      // ignore storage errors
+  const messages: DisplayMessage[] = useMemo(() => {
+    const out: DisplayMessage[] = (treeData?.activePath ?? []).map((n: AgentNode) => ({
+      id: n.id,
+      nodeId: n.id,
+      user: n.role === 'user',
+      compact: n.role === 'compact',
+      message: n.content,
+      toolTrace: n.toolTrace,
+      preview: n.preview,
+      progress: n.progress,
+      batchId: n.batchId,
+      loadedSkills: n.loadedSkills,
+      appliedSteering: n.appliedSteering,
+      slashCommand: n.slashCommand,
+    }))
+    if (pendingUserMsg) {
+      out.push({ id: 'pending-user', user: true, message: pendingUserMsg })
     }
+    if (localError) {
+      out.push({ id: 'local-err', message: localError })
+    }
+    return out
+  }, [treeData, pendingUserMsg, localError])
+
+  const slashSuggestions = useMemo(() => {
+    const trimmed = text.trimStart()
+    if (!trimmed.startsWith('/')) return []
+    const q = trimmed.toLowerCase()
+    const items = [
+      ...SLASH_BUILTINS,
+      ...prompts.map((p) => ({ cmd: `/${p.slug}`, desc: `一键注入：${p.name}` })),
+      ...enabledSkills.map((s) => ({ cmd: `/skill ${s.slug}`, desc: `技能：${s.name}` })),
+    ]
+    return items.filter((item) => item.cmd.toLowerCase().includes(q) || item.desc.toLowerCase().includes(q)).slice(0, 7)
+  }, [text, prompts, enabledSkills])
+
+  function send(value: string) {
+    const trimmed = value.trim()
+    if (!trimmed) return
+    setExpanded(true)
+    if (chat.isPending) {
+      if (sessionId) steerMut.mutate(trimmed)
+      return
+    }
+    setLocalError(null)
+    setPendingUserMsg(trimmed)
+    setText('')
+    chat.mutate({
+      message: trimmed,
+      sid: sessionId || undefined,
+      parentNodeId: forkParentId !== null ? forkParentId : undefined,
+      activeSkills: pinnedSkills.length ? pinnedSkills : undefined,
+    })
   }
 
   useEffect(() => {
     if (list.current) list.current.scrollTop = list.current.scrollHeight
-  }, [messages, expanded])
+  }, [messages.length, expanded])
+
+  const treeDepths = useMemo(() => {
+    const map = new Map<string, number>()
+    const nodes = treeData?.nodes ?? []
+    const byId = new Map(nodes.map((n) => [n.id, n]))
+    for (const n of nodes) {
+      let d = 0
+      let cur = n.parentId
+      while (cur && d < 20) {
+        d++
+        cur = byId.get(cur)?.parentId ?? null
+      }
+      map.set(n.id, d)
+    }
+    return map
+  }, [treeData?.nodes])
 
   return (
     <>
@@ -1443,13 +1598,13 @@ export function AssistantDock({
           >
             <input
               aria-label="向主控智能体下达指令"
-              placeholder={`向 ${accounts.length} 个 Muse 下达指令或查询进度（当前上下文：${contextLabel}）…`}
+              placeholder={`向 ${accounts.length} 个 Muse 下达指令、输入 / 斜杠命令（当前上下文：${contextLabel}）…`}
               value={text}
               onChange={(e) => setText(e.target.value)}
             />
           </form>
           <div className="dock-chips">
-            {['舰队概览', '总结进度', '查待审批', '全员对账'].map((q) => (
+            {['总结进度', '舰队概览', '/linuxdo-277', '查待审批'].map((q) => (
               <button key={q} className="tiny-btn" disabled={chat.isPending} onClick={() => send(q)}>
                 {q}
               </button>
@@ -1462,7 +1617,7 @@ export function AssistantDock({
         </div>
       )}
 
-      {/* Expanded Right Conversation Workspace */}
+      {/* Expanded Right Pi-Style Agent Command Deck */}
       {expanded && (
         <aside className="agent-panel">
           <div className="agent-head">
@@ -1475,14 +1630,16 @@ export function AssistantDock({
                 {settings?.enabled ? settings.model : '本地确定性引擎'} · {contextLabel}
               </small>
             </div>
-            <button
-              className="tiny-btn"
-              aria-label="清空对话"
-              disabled={!messages.length && !chat.isPending}
-              onClick={clearChat}
-            >
-              清空
-            </button>
+            {openPromptHub && (
+              <button
+                className="tiny-btn"
+                title="管理提示词一键注入与 Skills 技能库"
+                onClick={openPromptHub}
+              >
+                <UiIcon icon="lucide:sparkles" size={11} />
+                提示词
+              </button>
+            )}
             <button
               className="icon"
               aria-label="收起智能体"
@@ -1492,16 +1649,126 @@ export function AssistantDock({
             </button>
           </div>
 
+          {/* Pi-Style Persistent Session & Branch Tree Toolbar */}
+          <div className="px-3 py-2 border-b border-[var(--hairline)] flex flex-wrap items-center gap-1.5 bg-[var(--surface-raised)]">
+            <select
+              aria-label="切换会话"
+              className="flex-1 min-w-[110px] text-[11px] py-1 px-1.5"
+              value={sessionId}
+              onChange={(e) => {
+                setSessionId(e.target.value)
+                setForkParentId(null)
+              }}
+            >
+              {sessions.length === 0 ? (
+                <option value="">默认新会话</option>
+              ) : (
+                sessions.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.title} ({s.nodeCount})
+                  </option>
+                ))
+              )}
+            </select>
+            <button
+              className="tiny-btn"
+              title="新建持久化会话"
+              disabled={createSession.isPending}
+              onClick={() => createSession.mutate(undefined)}
+            >
+              <UiIcon icon="lucide:plus" size={11} />
+            </button>
+            <button
+              className={'tiny-btn ' + (treeOpen ? 'primary-mini' : '')}
+              title="查看并切换会话分支树 (/tree)"
+              disabled={!sessionId}
+              onClick={() => setTreeOpen((v) => !v)}
+            >
+              <UiIcon icon="lucide:git-branch" size={11} />
+              树{treeData ? `(${treeData.session.branchCount})` : ''}
+            </button>
+            <button
+              className="tiny-btn"
+              title="压缩当前会话历史 (/compact)"
+              disabled={!sessionId || compactSess.isPending || messages.length < 2}
+              onClick={() => compactSess.mutate()}
+            >
+              压缩
+            </button>
+            {sessionId && (
+              <a
+                className="tiny-btn"
+                title="导出当前分支为 Markdown"
+                href={`/api/agent/sessions/${encodeURIComponent(sessionId)}/export`}
+                download
+              >
+                导出
+              </a>
+            )}
+          </div>
+
+          {treeOpen && treeData && (
+            <div className="px-3 py-2 border-b border-[var(--hairline)] bg-[var(--surface-sunken)] max-h-48 overflow-y-auto space-y-1 text-[11px]">
+              <div className="flex items-center justify-between text-[var(--ink-muted)] mb-1">
+                <span>会话分支树（点击任意节点切换活跃分支）</span>
+                <button className="tiny-btn" onClick={() => setTreeOpen(false)}>
+                  收起
+                </button>
+              </div>
+              {treeData.nodes.length === 0 ? (
+                <div className="text-[var(--ink-muted)]">暂无节点</div>
+              ) : (
+                treeData.nodes.map((n) => {
+                  const depth = Math.min(treeDepths.get(n.id) ?? 0, 8)
+                  const isActive = treeData.session.activeNodeId === n.id
+                  return (
+                    <button
+                      key={n.id}
+                      className={
+                        'w-full text-left flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] ' +
+                        (isActive
+                          ? 'border-[var(--ink)] bg-[var(--surface-raised)] text-[var(--ink)] font-medium'
+                          : 'border-transparent hover:border-[var(--hairline)] text-[var(--ink-secondary)]')
+                      }
+                      style={{ paddingLeft: 8 + depth * 12 }}
+                      onClick={() => switchLeaf.mutate(n.id)}
+                    >
+                      <span className="font-mono text-[10px] opacity-70">
+                        {n.role === 'user' ? 'U' : n.role === 'compact' ? 'C' : 'A'}
+                      </span>
+                      <span className="truncate">{n.content.replace(/\s+/g, ' ').slice(0, 48)}</span>
+                    </button>
+                  )
+                })
+              )}
+            </div>
+          )}
+
           <div className="conversation" ref={list}>
             <div className="intro">
-              <h3>统一调度与进度汇总</h3>
-              <p>查询舰队实时进度、汇总今日产出、查看待审批项，或拟定批次派发计划。</p>
+              <h3>Pi 风格舰队主控台</h3>
+              <p>
+                支持多轮持久会话树与分支探索、按需加载 Skills、运行中 Steering 纠偏与{' '}
+                <code>/</code> 斜杠命令一键注入提示词。
+              </p>
             </div>
-            {messages.map((m, i) => (
-              <div className={'bubble ' + (m.user ? 'mine' : '')} key={i}>
-                {!m.user && m.toolTrace && m.toolTrace.length > 0 && (
+            {messages.map((m) => (
+              <div
+                className={
+                  m.compact
+                    ? 'rounded border border-dashed border-[var(--hairline)] bg-[var(--surface-sunken)] p-2.5 text-xs text-[var(--ink-secondary)] space-y-1'
+                    : 'bubble ' + (m.user ? 'mine' : '')
+                }
+                key={m.id}
+              >
+                {m.compact && (
+                  <div className="text-[10px] font-mono uppercase tracking-wider text-[var(--ink-muted)]">
+                    ── 上下文压缩检查点 (/compact) ──
+                  </div>
+                )}
+                {!m.user && ((m.toolTrace?.length ?? 0) > 0 || (m.loadedSkills?.length ?? 0) > 0 || (m.appliedSteering?.length ?? 0) > 0) && (
                   <div className="flex flex-wrap gap-1" aria-label="已调用工具">
-                    {m.toolTrace.map((t, idx) => (
+                    {(m.toolTrace ?? []).map((t, idx) => (
                       <span
                         key={`${t.name}-${idx}`}
                         title={t.summary}
@@ -1510,6 +1777,19 @@ export function AssistantDock({
                         {t.ok ? '✓' : '✗'} {t.name}
                       </span>
                     ))}
+                    {(m.loadedSkills ?? []).map((sk) => (
+                      <span
+                        key={`sk-${sk}`}
+                        className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border border-[var(--hairline)] bg-[var(--surface-sunken)] text-[var(--ink)]"
+                      >
+                        ⚡ {sk}
+                      </span>
+                    ))}
+                    {(m.appliedSteering ?? []).length > 0 && (
+                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-mono border border-[var(--hairline)] bg-[var(--surface-sunken)] text-[var(--ink)]">
+                        🧭 纠偏×{m.appliedSteering!.length}
+                      </span>
+                    )}
                   </div>
                 )}
                 <p>{m.message}</p>
@@ -1529,50 +1809,135 @@ export function AssistantDock({
                     <Evidence ids={m.report.evidence} />
                   </details>
                 )}
-                {m.batchId && (
-                  <button
-                    className="link"
-                    onClick={() => {
-                      openBatch(m.batchId!)
-                      if (window.innerWidth < 1100) setExpanded(false)
-                    }}
-                  >
-                    查看批次
-                    <UiIcon icon="lucide:arrow-right" size={13} />
-                  </button>
-                )}
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  {m.batchId ? (
+                    <button
+                      className="link"
+                      onClick={() => {
+                        openBatch(m.batchId!)
+                        if (window.innerWidth < 1100) setExpanded(false)
+                      }}
+                    >
+                      查看批次
+                      <UiIcon icon="lucide:arrow-right" size={13} />
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  {m.nodeId && !m.compact && (
+                    <button
+                      type="button"
+                      className="text-[10px] text-[var(--ink-muted)] hover:text-[var(--ink)] inline-flex items-center gap-0.5"
+                      title="从当前节点分叉出一条新对话路径"
+                      onClick={() => setForkParentId(m.nodeId!)}
+                    >
+                      <UiIcon icon="lucide:git-branch-plus" size={10} />
+                      从此分叉
+                    </button>
+                  )}
+                </div>
               </div>
             ))}
             {chat.isPending && (
               <small className="flex items-center gap-1.5">
                 <UiIcon icon="lucide:loader-2" size={13} className="animate-spin" />
-                正在查询…
+                主控智能体执行中（可在下方输入实时纠偏指令）…
               </small>
             )}
           </div>
 
-          <div className="composer">
-            <div className="flex flex-wrap gap-1.5 mb-2.5">
-              {['舰队概览', '总结进度', '今天做了什么', '查待审批', '全员对账', '给调研组派发任务'].map(
-                (t) => (
-                  <button
-                    key={t}
-                    className="tiny-btn"
-                    onClick={() => send(t)}
-                    disabled={chat.isPending}
+          <div className="composer relative">
+            {forkParentId && (
+              <div className="mb-1.5 flex items-center justify-between text-[11px] px-2 py-1 rounded border border-[var(--hairline)] bg-[var(--surface-sunken)] text-[var(--ink-secondary)]">
+                <span>正在从节点 {forkParentId.slice(0, 8)} 创建新分支</span>
+                <button className="tiny-btn" onClick={() => setForkParentId(null)}>
+                  取消分叉
+                </button>
+              </div>
+            )}
+
+            {(treeData?.pendingSteering?.length ?? 0) > 0 && (
+              <div className="mb-1.5 flex flex-wrap gap-1 text-[10px] font-mono text-[var(--ink-secondary)]">
+                {treeData!.pendingSteering.map((note, idx) => (
+                  <span
+                    key={idx}
+                    className="px-1.5 py-0.5 rounded border border-[var(--hairline)] bg-[var(--surface-sunken)]"
                   >
-                    {t}
+                    🧭 待生效纠偏：{note}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {slashSuggestions.length > 0 && (
+              <div className="mb-2 rounded-lg border border-[var(--hairline)] bg-[var(--surface)] shadow-lg overflow-hidden">
+                {slashSuggestions.map((s) => (
+                  <button
+                    key={s.cmd}
+                    type="button"
+                    className="w-full text-left px-2.5 py-1.5 text-xs flex items-center justify-between gap-2 hover:bg-[var(--surface-raised)] border-b last:border-b-0 border-[var(--hairline)]"
+                    onClick={() => setText(s.cmd)}
+                  >
+                    <code className="font-mono text-[var(--ink)]">{s.cmd}</code>
+                    <span className="text-[11px] text-[var(--ink-muted)] truncate">{s.desc}</span>
                   </button>
-                ),
-              )}
+                ))}
+              </div>
+            )}
+
+            {enabledSkills.length > 0 && (
+              <div className="flex flex-wrap gap-1 mb-2">
+                {enabledSkills.slice(0, 6).map((sk) => {
+                  const active = pinnedSkills.includes(sk.slug)
+                  return (
+                    <button
+                      key={sk.id}
+                      type="button"
+                      className={'tiny-btn ' + (active ? 'primary-mini' : '')}
+                      title={sk.description}
+                      onClick={() =>
+                        setPinnedSkills((prev) =>
+                          prev.includes(sk.slug)
+                            ? prev.filter((x) => x !== sk.slug)
+                            : [...prev, sk.slug],
+                        )
+                      }
+                    >
+                      ⚡ {sk.name}
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {['总结进度', '舰队概览', '/linuxdo-277', '查待审批', '全员对账'].map((t) => (
+                <button
+                  key={t}
+                  className="tiny-btn"
+                  onClick={() => send(t)}
+                  disabled={chat.isPending}
+                >
+                  {t}
+                </button>
+              ))}
             </div>
             <div className="prompt">
               <textarea
-                placeholder="向主控智能体下达指令…"
+                placeholder={
+                  chat.isPending
+                    ? '运行中：输入实时纠偏指令（Steering），按 Enter 插队生效…'
+                    : '向主控智能体下达指令，输入 / 调出斜杠命令与一键提示词模板…'
+                }
                 rows={3}
                 value={text}
                 onChange={(e) => setText(e.target.value)}
                 onKeyDown={(e) => {
+                  if (e.key === 'Tab' && slashSuggestions.length > 0) {
+                    e.preventDefault()
+                    setText(slashSuggestions[0].cmd)
+                    return
+                  }
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault()
                     send(text)
@@ -1581,14 +1946,16 @@ export function AssistantDock({
               />
               <button
                 className="primary"
-                aria-label="发送"
-                disabled={!text.trim() || chat.isPending}
+                aria-label={chat.isPending ? '发送纠偏指令' : '发送'}
+                disabled={!text.trim() || (chat.isPending && !sessionId)}
                 onClick={() => send(text)}
               >
-                <UiIcon icon="lucide:arrow-up" size={15} />
+                <UiIcon icon={chat.isPending ? 'lucide:compass' : 'lucide:arrow-up'} size={15} />
               </button>
             </div>
-            <small className="block text-center mt-1.5">派发任务前需手动预览确认</small>
+            <small className="block text-center mt-1.5">
+              派发与批量注入均需预览确认 · 输入 / 查看全部命令
+            </small>
           </div>
         </aside>
       )}

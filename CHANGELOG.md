@@ -4,6 +4,20 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+- **Phase D — One-Click Prompt Injection Hub & Pi-Agent-Inspired Management Agent Upgrade**:
+  - **Prompt Template Store & One-Click Injection (`apps/server/src/core/prompts.ts`, `apps/web/src/promptHub.tsx`)**:
+    - SQLite-persisted prompt template library with automatic `{{variable}}` extraction, pinned community slot (`LINUX DO #3354626/277` editable & permanent), plus built-in role-init, deep-research, and structured data-extract templates.
+    - One-click injection to a single real Muse (`POST /api/accounts/:id/protocol/inject` right inside `ProtocolLiveChat` drawer) OR across the entire fleet (`POST /api/prompts/:id/preview-inject` -> 1-click confirmation card) OR via `/` slash command (`/<template-slug>`, `/inject <slug>`).
+  - **Pi-Style Modular Agent Skills (`apps/server/src/core/skills.ts`)**:
+    - Progressive-disclosure skill catalog (`fleet-diagnostics`, `shard-orchestrator`, `prompt-rollout`, `quality-audit` + custom CRUD) loaded on demand via `load_skill` or `/skill <slug>` to keep system prompts lean.
+  - **Persistent Session Tree, Branching, Compaction & Live Steering (`apps/server/src/core/sessions.ts`, `apps/server/src/agent/master.ts`, `apps/web/src/panels.tsx`)**:
+    - SQLite DAG session trees (`agent_sessions` + `agent_nodes`) supporting arbitrary node branching/forking (`从此分叉`), inline `/tree` branch switcher, `/compact` checkpoint compression, and `.md` branch export.
+    - Bounded 5-round multi-step tool loop draining a per-session mid-flight **Steering queue** (`POST /api/agent/sessions/:id/steer`) between tool rounds so operators can course-correct live without aborting.
+    - Interactive `/` slash command autocomplete (`/fleet`, `/reconcile`, `/compact`, `/inject`, `/skill`, `/help`, plus dynamic template/skill slugs) and 6 new controlled tools (`list_prompt_templates`, `preview_prompt_injection`, `list_skills`, `load_skill`, `read_muse_chat`, `cancel_muse_chat`).
+
 ## [0.3.0] - 2026-12-18
 
 ### Added

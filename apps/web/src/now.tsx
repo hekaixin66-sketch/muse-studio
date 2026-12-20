@@ -13,6 +13,7 @@ import type {
   ProtocolMediaFile,
   ProtocolSendChat,
   ProtocolSession,
+  PromptTemplate,
   ProxyTestResult,
 } from '@muse/shared'
 import { MarkdownView, SandboxedHtmlPreview } from './markdown'
@@ -763,10 +764,37 @@ function ProtocolLiveChat({
   const [draft, setDraft] = useState('')
   const [initializedSession, setInitializedSession] = useState(false)
   const [dragActive, setDragActive] = useState(false)
+  const [injectOpen, setInjectOpen] = useState(false)
+  const [injectSelected, setInjectSelected] = useState<PromptTemplate | null>(null)
+  const [injectVars, setInjectVars] = useState<Record<string, string>>({})
   const { attachments, uploading, addFiles, removeAttachment, clearAttachments } =
     useAttachments(notify)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
+
+  const { data: promptTemplates = [] } = useQuery<PromptTemplate[]>({
+    queryKey: ['prompts'],
+    queryFn: () => api<PromptTemplate[]>('prompts'),
+    enabled: injectOpen,
+    staleTime: 15_000,
+  })
+
+  const injectPrompt = useMutation({
+    mutationFn: (vars: { templateId: string; variables?: Record<string, string> }) =>
+      api<{ ok: boolean; templateName?: string }>('accounts/' + account.accountId + '/protocol/inject', {
+        templateId: vars.templateId,
+        ...(vars.variables ? { variables: vars.variables } : {}),
+        ...(sessionId ? { sessionId } : {}),
+      }),
+    onSuccess: (res) => {
+      notify(`已向 ${account.name} 一键注入：${res.templateName ?? '提示词'}`)
+      setInjectOpen(false)
+      setInjectSelected(null)
+      setInjectVars({})
+      void refetchChat()
+      void refetchSessions()
+    },
+  })
 
   const online = account.connection === 'online'
 
@@ -910,6 +938,18 @@ function ProtocolLiveChat({
         </select>
         <button
           type="button"
+          className={'tiny-btn shrink-0 ' + (injectOpen ? 'primary-mini' : '')}
+          title="一键向当前 Muse 注入预设提示词"
+          onClick={() => {
+            setInjectOpen((v) => !v)
+            setInjectSelected(null)
+          }}
+        >
+          <UiIcon icon="lucide:sparkles" size={11} />
+          一键注入
+        </button>
+        <button
+          type="button"
           className="tiny-btn shrink-0"
           disabled={isFetching}
           onClick={() => {
@@ -921,6 +961,81 @@ function ProtocolLiveChat({
           刷新
         </button>
       </div>
+
+      {injectOpen && (
+        <div className="rounded-lg border border-[var(--hairline)] bg-[var(--surface-raised)] p-2.5 space-y-2 text-xs">
+          <div className="flex items-center justify-between">
+            <strong className="text-[var(--ink)]">选择要一键注入给 {account.name} 的提示词</strong>
+            <button
+              type="button"
+              className="tiny-btn"
+              onClick={() => {
+                setInjectOpen(false)
+                setInjectSelected(null)
+              }}
+            >
+              关闭
+            </button>
+          </div>
+          {injectSelected ? (
+            <div className="space-y-2">
+              <div className="text-[11px] text-[var(--ink-secondary)]">
+                模板：<strong>{injectSelected.name}</strong>
+              </div>
+              {injectSelected.variables.map((v) => (
+                <input
+                  key={v}
+                  className="w-full text-xs"
+                  placeholder={`填写 {{${v}}}`}
+                  value={injectVars[v] ?? ''}
+                  onChange={(e) => setInjectVars((p) => ({ ...p, [v]: e.target.value }))}
+                />
+              ))}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="tiny-btn primary-mini"
+                  disabled={injectPrompt.isPending}
+                  onClick={() =>
+                    injectPrompt.mutate({ templateId: injectSelected.id, variables: injectVars })
+                  }
+                >
+                  {injectPrompt.isPending ? '注入中…' : '立即注入'}
+                </button>
+                <button
+                  type="button"
+                  className="tiny-btn"
+                  onClick={() => setInjectSelected(null)}
+                >
+                  返回列表
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1.5">
+              {promptTemplates.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  className="tiny-btn"
+                  disabled={injectPrompt.isPending}
+                  onClick={() => {
+                    if (tpl.variables.length > 0) {
+                      setInjectSelected(tpl)
+                      setInjectVars(Object.fromEntries(tpl.variables.map((v) => [v, ''])))
+                    } else {
+                      injectPrompt.mutate({ templateId: tpl.id })
+                    }
+                  }}
+                >
+                  {tpl.pinned && '★ '}
+                  {tpl.name}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Live conversation viewport */}
       <div

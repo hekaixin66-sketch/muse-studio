@@ -27,6 +27,10 @@ import {
   PlanBatchRequest,
   PreviewRequest,
   ProtocolCancelChat,
+  ProtocolConnectorConnectRequest,
+  ProtocolConnectorDisconnectRequest,
+  ProtocolConnectorReconnectRequest,
+  ProtocolCustomConnectorRegisterRequest,
   ProtocolSendChat,
   ProxyTestRequest,
   StartBrowserLogin,
@@ -79,6 +83,10 @@ const attachmentParams = z.object({
   id: z.string().min(1).max(128),
   uploadId: z.string().min(1).max(128),
 })
+const connectorItemParams = z.object({
+  id: z.string().min(1).max(128),
+  connectorId: z.string().min(1).max(128),
+})
 const cancelConnectorBody = z.object({ taskId: z.string().trim().min(1).max(128).optional() })
 const query = z.object({ date: day.optional() })
 const notFoundErrors = new Set([
@@ -118,6 +126,7 @@ const safeErrors = new Set([
   '账号存在进行中、待审批或待核查任务，无法删除',
   '仅 Connector 驱动支持此操作',
   '仅 Protocol 驱动支持此操作',
+  '非法的连接器 ID',
   '请先签发新的 Connector 令牌并完成客户端握手',
   '当前没有可取消的活跃任务',
   '分片模式至少需要 1 个分片项',
@@ -231,7 +240,10 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
       const allowEmptyPost =
         /^\/api\/connector\/[^/]+\/(?:pull-task|heartbeat)(?:\?|$)/.test(req.url) ||
         /^\/api\/connector\/batch-tokens(?:\?|$)/.test(req.url) ||
-        /^\/api\/accounts\/[^/]+\/connector\/cancel(?:\?|$)/.test(req.url)
+        /^\/api\/accounts\/[^/]+\/connector\/cancel(?:\?|$)/.test(req.url) ||
+        /^\/api\/accounts\/[^/]+\/protocol\/connectors\/[^/]+\/(?:connect|reconnect|disconnect)(?:\?|$)/.test(
+          req.url,
+        )
       const binaryUpload =
         req.method === 'POST' &&
         req.routeOptions.url === '/api/uploads' &&
@@ -424,6 +436,52 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     reply.header('Cache-Control', 'private, max-age=300')
     reply.type(mime)
     return reply.send(buffer)
+  })
+  app.get('/api/accounts/:id/protocol/connectors', (req, reply) => {
+    const id = key.parse(req.params).id
+    const { mode } = chatQuery.parse(req.query)
+    return timed(reply, () => fleet.protocolConnectors(id, mode))
+  })
+  app.get('/api/accounts/:id/protocol/connectors/:connectorId', (req) => {
+    const p = connectorItemParams.parse(req.params)
+    return fleet.protocolConnectorDetail(p.id, p.connectorId)
+  })
+  app.post('/api/accounts/:id/protocol/connectors/:connectorId/connect', (req) => {
+    const p = connectorItemParams.parse(req.params)
+    return fleet.protocolConnectConnector(
+      p.id,
+      p.connectorId,
+      ProtocolConnectorConnectRequest.parse(req.body ?? {}),
+    )
+  })
+  app.post('/api/accounts/:id/protocol/connectors/:connectorId/reconnect', (req) => {
+    const p = connectorItemParams.parse(req.params)
+    return fleet.protocolReconnectConnector(
+      p.id,
+      p.connectorId,
+      ProtocolConnectorReconnectRequest.parse(req.body ?? {}),
+    )
+  })
+  app.post('/api/accounts/:id/protocol/connectors/:connectorId/disconnect', (req) => {
+    const p = connectorItemParams.parse(req.params)
+    return fleet.protocolDisconnectConnector(
+      p.id,
+      p.connectorId,
+      ProtocolConnectorDisconnectRequest.parse(req.body ?? {}),
+    )
+  })
+  app.get('/api/accounts/:id/protocol/custom-connectors', (req) =>
+    fleet.protocolCustomConnectors(key.parse(req.params).id),
+  )
+  app.post('/api/accounts/:id/protocol/custom-connectors', (req) =>
+    fleet.protocolRegisterCustomConnector(
+      key.parse(req.params).id,
+      ProtocolCustomConnectorRegisterRequest.parse(req.body ?? {}),
+    ),
+  )
+  app.delete('/api/accounts/:id/protocol/custom-connectors/:connectorId', (req) => {
+    const p = connectorItemParams.parse(req.params)
+    return fleet.protocolDeleteCustomConnector(p.id, p.connectorId)
   })
   app.post('/api/connector/:id/pull-task', async (req) => {
     const id = key.parse(req.params).id

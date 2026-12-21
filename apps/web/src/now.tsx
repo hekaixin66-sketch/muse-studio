@@ -10,6 +10,9 @@ import type {
   DurableEvent,
   ProtocolAccountInfo,
   ProtocolBrowserTask,
+  ProtocolConnectorDetail,
+  ProtocolConnectorListResponse,
+  ProtocolConnectorSummary,
   ProtocolMediaFile,
   ProtocolSendChat,
   PromptTemplate,
@@ -23,6 +26,13 @@ import {
   protocolChatBootstrap,
   protocolChatBootstrapKey,
   protocolChatHistoryPage,
+  protocolConnectConnector,
+  protocolConnectorDetail,
+  protocolConnectors,
+  protocolDeleteCustomConnector,
+  protocolDisconnectConnector,
+  protocolReconnectConnector,
+  protocolRegisterCustomConnector,
   revokeConnectorToken,
 } from './api'
 import type {
@@ -1671,6 +1681,719 @@ function ProtocolLiveChat({
   )
 }
 
+function ProtocolConnectorDetailBox({
+  accountId,
+  connector,
+  onOAuthUrl,
+  onChanged,
+  notify,
+}: {
+  accountId: string
+  connector: ProtocolConnectorSummary
+  onOAuthUrl: (label: string, url: string) => void
+  onChanged: () => void
+  notify: (msg: string) => void
+}) {
+  const { data, isLoading, error, refetch } = useQuery<ProtocolConnectorDetail>({
+    queryKey: ['protocol/connector-detail', accountId, connector.id],
+    queryFn: () => protocolConnectorDetail(accountId, connector.id),
+    staleTime: 10_000,
+  })
+
+  const linkAnother = useMutation({
+    mutationFn: () => protocolConnectConnector(accountId, connector.id, { multiAccount: true }),
+    onSuccess: (res) => {
+      if (res.url) {
+        onOAuthUrl(`${connector.name} · 新增绑定账号`, res.url)
+      } else {
+        notify(`${connector.name} 绑定请求已提交`)
+      }
+      onChanged()
+      void refetch()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '发起绑定失败'),
+  })
+
+  const reconnectSub = useMutation({
+    mutationFn: (connectorAccountId: string) =>
+      protocolReconnectConnector(accountId, connector.id, { connectorAccountId }),
+    onSuccess: (res) => {
+      if (res.url) {
+        onOAuthUrl(`${connector.name} · 重新授权`, res.url)
+      } else {
+        notify(`${connector.name} 重新授权已提交`)
+      }
+      onChanged()
+      void refetch()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '重新授权失败'),
+  })
+
+  const unlinkSub = useMutation({
+    mutationFn: (connectorAccountId: string) =>
+      protocolDisconnectConnector(accountId, connector.id, { connectorAccountId }),
+    onSuccess: () => {
+      notify(`已解绑 ${connector.name} 子账号`)
+      onChanged()
+      void refetch()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '解绑子账号失败'),
+  })
+
+  if (isLoading) {
+    return <small className="block pt-1.5 text-[var(--ink-muted)]">正在读取连接器详情…</small>
+  }
+  if (error) {
+    return (
+      <small className="block pt-1.5" style={{ color: 'var(--danger)' }}>
+        读取详情失败：{error instanceof Error ? error.message : '未知错误'}
+      </small>
+    )
+  }
+  if (!data) return null
+
+  return (
+    <div className="mt-2 pt-2 border-t border-[var(--hairline)] space-y-2 text-[11px]">
+      {data.managementKind && (
+        <div className="flex justify-between gap-2 text-[var(--ink-secondary)]">
+          <span>管理方式</span>
+          <span className="font-mono">{data.managementKind}</span>
+        </div>
+      )}
+
+      {data.supportsMultipleAccounts && (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-medium text-[var(--ink)]">
+              已绑定子账号（{data.accounts.length}）
+            </span>
+            <button
+              type="button"
+              className="tiny-btn primary-mini"
+              disabled={linkAnother.isPending}
+              onClick={() => linkAnother.mutate()}
+            >
+              {linkAnother.isPending ? '生成中…' : '+ 绑定新账号'}
+            </button>
+          </div>
+          {data.accounts.length === 0 ? (
+            <small className="block text-[var(--ink-muted)]">暂无已绑定子账号</small>
+          ) : (
+            <div className="space-y-1">
+              {data.accounts.map((sub) => (
+                <div
+                  key={sub.accountId}
+                  className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--surface-sunken)] border border-[var(--hairline)]"
+                >
+                  <div className="min-w-0">
+                    <div className="font-medium text-[var(--ink)] truncate">{sub.label}</div>
+                    <small className="font-mono text-[10px] text-[var(--ink-muted)] truncate block">
+                      {sub.email || sub.accountId}
+                      {sub.needsReauth ? ' · 需重新授权' : ''}
+                    </small>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      className="tiny-btn"
+                      disabled={reconnectSub.isPending}
+                      onClick={() => reconnectSub.mutate(sub.accountId)}
+                    >
+                      重连
+                    </button>
+                    <button
+                      type="button"
+                      className="tiny-btn"
+                      style={{ color: 'var(--danger)' }}
+                      disabled={unlinkSub.isPending}
+                      onClick={() => unlinkSub.mutate(sub.accountId)}
+                    >
+                      解绑
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {data.webhooks.length > 0 && (
+        <div className="space-y-1">
+          <span className="font-medium text-[var(--ink)] block">
+            Webhook 触发源（{data.webhooks.length}）
+          </span>
+          {data.webhooks.map((wh) => (
+            <div
+              key={wh.id}
+              className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-[var(--surface-sunken)] border border-[var(--hairline)]"
+            >
+              <span className="truncate font-mono">{wh.name || wh.sourceId || wh.id}</span>
+              <span className="rail-tag shrink-0">{wh.status || 'active'}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ProtocolConnectorsPanel({
+  account,
+  onGoInfo,
+}: {
+  account: Account
+  onGoInfo: () => void
+}) {
+  const { notify } = useFleet()
+  const online = account.connection === 'online'
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState<'all' | 'connected' | 'reauth' | 'disconnected' | 'custom'>('all')
+  const [expandedId, setExpandedId] = useState<string | null>(null)
+  const [apiKeyTarget, setApiKeyTarget] = useState<string | null>(null)
+  const [apiKeyValue, setApiKeyValue] = useState('')
+  const [oauthBanner, setOauthBanner] = useState<{ label: string; url: string } | null>(null)
+  const [showCustomForm, setShowCustomForm] = useState(false)
+  const [customName, setCustomName] = useState('')
+  const [customUrl, setCustomUrl] = useState('')
+  const [customDesc, setCustomDesc] = useState('')
+  const [customAuthType, setCustomAuthType] = useState<'oauth' | 'api_key' | 'none'>('oauth')
+  const [customApiKey, setCustomApiKey] = useState('')
+  const [customClientId, setCustomClientId] = useState('')
+  const [customClientSecret, setCustomClientSecret] = useState('')
+  const [customAuthUrl, setCustomAuthUrl] = useState('')
+  const [customTokenUrl, setCustomTokenUrl] = useState('')
+
+  const { data, isLoading, isFetching, error, refetch } = useQuery<ProtocolConnectorListResponse>({
+    queryKey: ['protocol/connectors', account.accountId],
+    queryFn: () => protocolConnectors(account.accountId, 'swr'),
+    enabled: online,
+    staleTime: 10_000,
+  })
+
+  const refreshLive = useMutation({
+    mutationFn: () => protocolConnectors(account.accountId, 'live'),
+    onSuccess: (res) => {
+      client.setQueryData(['protocol/connectors', account.accountId], res)
+      notify(`已同步 ${res.connectors.length} 个 Muse 原生连接器`)
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '同步连接器列表失败'),
+  })
+
+  const openOAuth = (label: string, url: string) => {
+    setOauthBanner({ label, url })
+    try {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    } catch {
+      // Popup blocked; banner still provides direct link + copy button.
+    }
+    notify(`${label}：已生成授权链接，请在新页面完成授权后点击刷新`)
+  }
+
+  const connectMut = useMutation({
+    mutationFn: (vars: { connector: ProtocolConnectorSummary; apiKey?: string }) =>
+      protocolConnectConnector(account.accountId, vars.connector.id, {
+        ...(vars.apiKey ? { apiKey: vars.apiKey } : {}),
+        ...(vars.connector.supportsMultipleAccounts ? { multiAccount: true } : {}),
+      }),
+    onSuccess: (res, vars) => {
+      setApiKeyTarget(null)
+      setApiKeyValue('')
+      if (res.url) {
+        openOAuth(vars.connector.name, res.url)
+      } else {
+        notify(`已连接 ${vars.connector.name}`)
+      }
+      refreshLive.mutate()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '连接失败'),
+  })
+
+  const reconnectMut = useMutation({
+    mutationFn: (connector: ProtocolConnectorSummary) =>
+      protocolReconnectConnector(account.accountId, connector.id, {}),
+    onSuccess: (res, connector) => {
+      if (res.url) {
+        openOAuth(`${connector.name} · 重新授权`, res.url)
+      } else {
+        notify(`${connector.name} 重新授权已提交`)
+      }
+      refreshLive.mutate()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '重新授权失败'),
+  })
+
+  const disconnectMut = useMutation({
+    mutationFn: (connector: ProtocolConnectorSummary) =>
+      protocolDisconnectConnector(account.accountId, connector.id, {}),
+    onSuccess: (_res, connector) => {
+      notify(`已断开 ${connector.name}`)
+      if (expandedId === connector.id) setExpandedId(null)
+      refreshLive.mutate()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '断开连接失败'),
+  })
+
+  const registerCustomMut = useMutation({
+    mutationFn: () =>
+      protocolRegisterCustomConnector(account.accountId, {
+        name: customName.trim(),
+        ...(customUrl.trim() ? { url: customUrl.trim() } : {}),
+        ...(customDesc.trim() ? { description: customDesc.trim() } : {}),
+        authType: customAuthType,
+        ...(customAuthType === 'api_key' && customApiKey.trim() ? { apiKey: customApiKey.trim() } : {}),
+        ...(customAuthType === 'oauth' && customClientId.trim()
+          ? { oauthClientId: customClientId.trim() }
+          : {}),
+        ...(customAuthType === 'oauth' && customClientSecret.trim()
+          ? { oauthClientSecret: customClientSecret.trim() }
+          : {}),
+        ...(customAuthType === 'oauth' && customAuthUrl.trim()
+          ? { authorizationUrl: customAuthUrl.trim() }
+          : {}),
+        ...(customAuthType === 'oauth' && customTokenUrl.trim()
+          ? { tokenUrl: customTokenUrl.trim() }
+          : {}),
+      }),
+    onSuccess: (res) => {
+      setShowCustomForm(false)
+      setCustomName('')
+      setCustomUrl('')
+      setCustomDesc('')
+      setCustomApiKey('')
+      setCustomClientId('')
+      setCustomClientSecret('')
+      setCustomAuthUrl('')
+      setCustomTokenUrl('')
+      if (res.url) {
+        openOAuth(`自定义连接器 · ${res.connectorId}`, res.url)
+      } else {
+        notify(`已注册自定义连接器：${res.connectorId}`)
+      }
+      refreshLive.mutate()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '注册自定义连接器失败'),
+  })
+
+  const deleteCustomMut = useMutation({
+    mutationFn: (connector: ProtocolConnectorSummary) =>
+      protocolDeleteCustomConnector(account.accountId, connector.id),
+    onSuccess: (_res, connector) => {
+      notify(`已删除自定义连接器：${connector.name}`)
+      if (expandedId === connector.id) setExpandedId(null)
+      refreshLive.mutate()
+    },
+    onError: (e) => notify(e instanceof Error ? e.message : '删除自定义连接器失败'),
+  })
+
+  if (!online) {
+    return (
+      <div className="well mt-4 space-y-2.5 text-xs">
+        <strong className="block text-[var(--ink)]">账号当前未在线</strong>
+        <p className="text-[var(--ink-secondary)]">
+          完成 Muse 登录并上线后，可在此直接管理该账号绑定的 Gmail、Calendar、GitHub、Slack、Notion 及自定义连接器。
+        </p>
+        <button type="button" className="tiny-btn primary-mini" onClick={onGoInfo}>
+          前往「账号信息」登录 / 恢复在线
+        </button>
+      </div>
+    )
+  }
+
+  const all = data?.connectors ?? []
+  const connectedCount = all.filter((c) => c.state === 'connected').length
+  const reauthCount = all.filter((c) => c.needsReauth).length
+  const customCount = all.filter((c) => c.isCustom).length
+  const q = search.trim().toLowerCase()
+  const filtered = all.filter((c) => {
+    if (filter === 'connected' && c.state !== 'connected') return false
+    if (filter === 'reauth' && !c.needsReauth) return false
+    if (filter === 'disconnected' && c.state === 'connected') return false
+    if (filter === 'custom' && !c.isCustom) return false
+    if (q) {
+      return (
+        c.id.toLowerCase().includes(q) ||
+        c.name.toLowerCase().includes(q) ||
+        c.description.toLowerCase().includes(q)
+      )
+    }
+    return true
+  })
+
+  return (
+    <div className="space-y-3 mt-4 min-w-0">
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <span className="text-xs font-semibold text-[var(--ink)]">Muse 原生连接器</span>
+          <span className="rail-tag">已连 {connectedCount}/{all.length}</span>
+          {reauthCount > 0 && (
+            <span className="rail-tag warn">需重连 {reauthCount}</span>
+          )}
+        </div>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            className="tiny-btn"
+            disabled={refreshLive.isPending || isFetching}
+            onClick={() => refreshLive.mutate()}
+          >
+            <UiIcon icon="lucide:refresh-cw" size={11} />
+            {refreshLive.isPending ? '同步中…' : '刷新'}
+          </button>
+          <button
+            type="button"
+            className="tiny-btn primary-mini"
+            onClick={() => setShowCustomForm((v) => !v)}
+          >
+            <UiIcon icon="lucide:plus" size={11} />
+            自定义连接器
+          </button>
+        </div>
+      </div>
+
+      {oauthBanner && (
+        <div
+          className="rounded border p-2.5 space-y-2 text-xs min-w-0"
+          style={{ borderColor: 'var(--warn-border)', background: 'var(--warn-bg)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <strong className="text-[var(--ink)] truncate">{oauthBanner.label} · 待完成授权</strong>
+            <button type="button" className="tiny-btn" onClick={() => setOauthBanner(null)}>
+              关闭
+            </button>
+          </div>
+          <div className="font-mono text-[10px] break-all text-[var(--ink-secondary)]">
+            {oauthBanner.url}
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <a
+              href={oauthBanner.url}
+              target="_blank"
+              rel="noreferrer"
+              className="tiny-btn primary-mini"
+            >
+              <UiIcon icon="lucide:external-link" size={11} />
+              打开授权页
+            </a>
+            <button
+              type="button"
+              className="tiny-btn"
+              onClick={() => {
+                void navigator.clipboard
+                  ?.writeText(oauthBanner.url)
+                  .then(() => notify('已复制 OAuth 授权链接'))
+              }}
+            >
+              复制链接
+            </button>
+            <button
+              type="button"
+              className="tiny-btn"
+              onClick={() => {
+                setOauthBanner(null)
+                refreshLive.mutate()
+              }}
+            >
+              我已完成授权，刷新状态
+            </button>
+          </div>
+        </div>
+      )}
+
+      {showCustomForm && (
+        <div className="well space-y-2 text-xs min-w-0">
+          <div className="flex items-center justify-between gap-2">
+            <strong>注册自定义连接器（Custom Connector）</strong>
+            <button type="button" className="tiny-btn" onClick={() => setShowCustomForm(false)}>
+              取消
+            </button>
+          </div>
+          <input
+            type="text"
+            placeholder="名称（必填，如 My MCP Server / Internal CRM）"
+            value={customName}
+            onChange={(e) => setCustomName(e.target.value)}
+            className="w-full text-xs"
+          />
+          <input
+            type="text"
+            placeholder="服务地址 URL（如 https://mcp.example.com/sse）"
+            value={customUrl}
+            onChange={(e) => setCustomUrl(e.target.value)}
+            className="w-full text-xs font-mono"
+          />
+          <input
+            type="text"
+            placeholder="简要说明（可选）"
+            value={customDesc}
+            onChange={(e) => setCustomDesc(e.target.value)}
+            className="w-full text-xs"
+          />
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-[var(--ink-secondary)] shrink-0">鉴权方式</span>
+            <select
+              className="flex-1 text-xs py-1 px-2"
+              value={customAuthType}
+              onChange={(e) => setCustomAuthType(e.target.value as 'oauth' | 'api_key' | 'none')}
+            >
+              <option value="oauth">OAuth 2.0</option>
+              <option value="api_key">API Key</option>
+              <option value="none">无鉴权（None）</option>
+            </select>
+          </div>
+          {customAuthType === 'api_key' && (
+            <input
+              type="password"
+              placeholder="API Key"
+              value={customApiKey}
+              onChange={(e) => setCustomApiKey(e.target.value)}
+              className="w-full text-xs font-mono"
+            />
+          )}
+          {customAuthType === 'oauth' && (
+            <div className="grid grid-cols-1 gap-1.5">
+              <input
+                type="text"
+                placeholder="OAuth Client ID（可选）"
+                value={customClientId}
+                onChange={(e) => setCustomClientId(e.target.value)}
+                className="w-full text-xs font-mono"
+              />
+              <input
+                type="password"
+                placeholder="OAuth Client Secret（可选）"
+                value={customClientSecret}
+                onChange={(e) => setCustomClientSecret(e.target.value)}
+                className="w-full text-xs font-mono"
+              />
+              <input
+                type="text"
+                placeholder="Authorization URL（可选）"
+                value={customAuthUrl}
+                onChange={(e) => setCustomAuthUrl(e.target.value)}
+                className="w-full text-xs font-mono"
+              />
+              <input
+                type="text"
+                placeholder="Token URL（可选）"
+                value={customTokenUrl}
+                onChange={(e) => setCustomTokenUrl(e.target.value)}
+                className="w-full text-xs font-mono"
+              />
+            </div>
+          )}
+          <div className="flex justify-end">
+            <button
+              type="button"
+              className="tiny-btn primary-mini"
+              disabled={!customName.trim() || registerCustomMut.isPending}
+              onClick={() => registerCustomMut.mutate()}
+            >
+              {registerCustomMut.isPending ? '注册中…' : '提交注册'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-2">
+        <input
+          type="search"
+          aria-label="搜索 Muse 连接器"
+          placeholder="搜索连接器名称、ID 或描述（如 gmail / github / notion）…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          className="w-full text-xs"
+        />
+        <div className="flex items-center gap-1.5 flex-wrap">
+          {(
+            [
+              ['all', `全部 (${all.length})`],
+              ['connected', `已连接 (${connectedCount})`],
+              ['reauth', `需重连 (${reauthCount})`],
+              ['disconnected', `未连接 (${Math.max(0, all.length - connectedCount)})`],
+              ['custom', `自定义 (${customCount})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={'tiny-btn ' + (filter === key ? 'primary-mini' : '')}
+              onClick={() => setFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {isLoading && !data ? (
+        <div className="well text-center py-6 text-xs text-[var(--ink-muted)]">
+          正在从 Muse VM 拉取原生连接器列表…
+        </div>
+      ) : error ? (
+        <div className="well space-y-2 text-xs">
+          <div style={{ color: 'var(--danger)' }}>
+            拉取连接器失败：{error instanceof Error ? error.message : '未知错误'}
+          </div>
+          <button type="button" className="tiny-btn" onClick={() => void refetch()}>
+            重试
+          </button>
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="well text-center py-6 text-xs text-[var(--ink-muted)]">
+          {all.length === 0
+            ? '当前 Muse 账号暂无可用连接器'
+            : '没有匹配当前筛选条件的连接器'}
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {filtered.map((c) => {
+            const isConnected = c.state === 'connected'
+            const isExpanded = expandedId === c.id
+            const showKeyBox = apiKeyTarget === c.id
+            return (
+              <div
+                key={c.id}
+                className="rounded-lg border border-[var(--hairline)] bg-[var(--surface-raised)] p-2.5 space-y-1.5 min-w-0"
+              >
+                <div className="flex items-start justify-between gap-2 min-w-0">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <strong className="text-xs text-[var(--ink)]">{c.name}</strong>
+                      <span className="font-mono text-[10px] text-[var(--ink-muted)]">{c.id}</span>
+                      {c.isCustom && <span className="rail-tag">自定义</span>}
+                      {c.supportsMultipleAccounts && <span className="rail-tag">多账号</span>}
+                    </div>
+                    {c.description && (
+                      <p className="text-[11px] text-[var(--ink-secondary)] mt-0.5 break-words">
+                        {c.description}
+                      </p>
+                    )}
+                  </div>
+                  <span
+                    className={'rail-tag shrink-0 ' + (c.needsReauth ? 'warn' : '')}
+                    style={
+                      c.needsReauth
+                        ? undefined
+                        : isConnected
+                          ? {
+                              color: 'var(--ok)',
+                              borderColor: 'var(--ok-border, var(--hairline))',
+                              background: 'var(--ok-bg, var(--surface-sunken))',
+                            }
+                          : undefined
+                    }
+                  >
+                    {c.needsReauth ? '需重新授权' : isConnected ? '已连接' : '未连接'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap pt-0.5">
+                  {!isConnected && (
+                    <>
+                      <button
+                        type="button"
+                        className="tiny-btn primary-mini"
+                        disabled={connectMut.isPending}
+                        onClick={() => connectMut.mutate({ connector: c })}
+                      >
+                        连接
+                      </button>
+                      <button
+                        type="button"
+                        className="tiny-btn"
+                        onClick={() => {
+                          setApiKeyTarget(showKeyBox ? null : c.id)
+                          setApiKeyValue('')
+                        }}
+                      >
+                        API Key 连接
+                      </button>
+                    </>
+                  )}
+                  {c.needsReauth && !c.supportsMultipleAccounts && (
+                    <button
+                      type="button"
+                      className="tiny-btn primary-mini"
+                      disabled={reconnectMut.isPending}
+                      onClick={() => reconnectMut.mutate(c)}
+                    >
+                      重新授权
+                    </button>
+                  )}
+                  {(isConnected || c.supportsMultipleAccounts || c.needsReauth) && (
+                    <button
+                      type="button"
+                      className="tiny-btn"
+                      onClick={() => setExpandedId(isExpanded ? null : c.id)}
+                    >
+                      {isExpanded ? '收起详情' : c.supportsMultipleAccounts ? '多账号 / 详情' : '详情 / Webhook'}
+                    </button>
+                  )}
+                  {isConnected && !c.supportsMultipleAccounts && (
+                    <button
+                      type="button"
+                      className="tiny-btn"
+                      style={{ color: 'var(--danger)' }}
+                      disabled={disconnectMut.isPending}
+                      onClick={() => disconnectMut.mutate(c)}
+                    >
+                      断开
+                    </button>
+                  )}
+                  {c.isCustom && (
+                    <button
+                      type="button"
+                      className="tiny-btn"
+                      style={{ color: 'var(--danger)' }}
+                      disabled={deleteCustomMut.isPending}
+                      onClick={() => deleteCustomMut.mutate(c)}
+                    >
+                      删除
+                    </button>
+                  )}
+                </div>
+
+                {showKeyBox && (
+                  <div className="flex items-center gap-1.5 pt-1">
+                    <input
+                      type="password"
+                      placeholder="粘贴 API Key…"
+                      value={apiKeyValue}
+                      onChange={(e) => setApiKeyValue(e.target.value)}
+                      className="flex-1 text-xs font-mono min-w-0"
+                    />
+                    <button
+                      type="button"
+                      className="tiny-btn primary-mini shrink-0"
+                      disabled={!apiKeyValue.trim() || connectMut.isPending}
+                      onClick={() =>
+                        connectMut.mutate({ connector: c, apiKey: apiKeyValue.trim() })
+                      }
+                    >
+                      提交
+                    </button>
+                  </div>
+                )}
+
+                {isExpanded && (
+                  <ProtocolConnectorDetailBox
+                    accountId={account.accountId}
+                    connector={c}
+                    onOAuthUrl={openOAuth}
+                    onChanged={() => refreshLive.mutate()}
+                    notify={notify}
+                  />
+                )}
+              </div>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function AccountDrawer({
   a,
   initialDate,
@@ -1684,7 +2407,7 @@ export function AccountDrawer({
   const zone = settings?.timezone ?? 'Asia/Shanghai'
   const todayStr = new Date(now).toLocaleDateString('sv-SE', { timeZone: zone })
   const [date, setDate] = useState(initialDate || todayStr)
-  const [tab, setTab] = useState<'task' | 'browser' | 'timeline' | 'info'>(
+  const [tab, setTab] = useState<'task' | 'connectors' | 'browser' | 'timeline' | 'info'>(
     initialDate ? 'timeline' : a.driver === 'protocol' && a.connection !== 'online' ? 'info' : 'task',
   )
   const [darkLog, setDarkLog] = useState(false)
@@ -1971,9 +2694,17 @@ export function AccountDrawer({
           {a.driver === 'protocol' ? '实时对话' : '当前任务'}
         </button>
         {a.driver === 'protocol' && (
-          <button className={tab === 'browser' ? 'active' : ''} onClick={() => setTab('browser')}>
-            VM 浏览器
-          </button>
+          <>
+            <button
+              className={tab === 'connectors' ? 'active' : ''}
+              onClick={() => setTab('connectors')}
+            >
+              连接器
+            </button>
+            <button className={tab === 'browser' ? 'active' : ''} onClick={() => setTab('browser')}>
+              VM 浏览器
+            </button>
+          </>
         )}
         <button className={tab === 'timeline' ? 'active' : ''} onClick={() => setTab('timeline')}>
           今日足迹
@@ -2018,6 +2749,10 @@ export function AccountDrawer({
             )}
           </div>
         ))}
+
+      {tab === 'connectors' && a.driver === 'protocol' && (
+        <ProtocolConnectorsPanel account={a} onGoInfo={() => setTab('info')} />
+      )}
 
       {tab === 'browser' && a.driver === 'protocol' && (
         <ProtocolVmBrowser account={a} onGoInfo={() => setTab('info')} />

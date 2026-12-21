@@ -45,7 +45,7 @@
   - 独立 Python Sidecar（`muse-cli` + `curl_cffi`）按代理出口分桶隔离，支持全局 / 单账号 **直连 / Clash 订阅解析与节点选择 / 静态独享 IP**；
   - 支持 Chrome / Edge / Chromium / Brave 独立 Profile 扫码登录与手动 Cookie 导入（无桌面 Linux VPS 自动切换 Cookie 导入模式）；
   - 跨平台加密凭据保险库（AES-256-GCM 信封加密，主密钥自动托管于 **Windows DPAPI / macOS Keychain / Linux Secret Service**，Headless 服务器支持 `keyfile (0600)` / 环境变量 / `scrypt` 口令）；
-  - 抽屉内建 **极速双向多媒体对话**（SQLite 本地快照 SWR 秒开 + SSE 静默刷新 + **Noise 隧道真多路复用** + 200 MiB 媒体磁盘 LRU 缓存 + 乐观发送 + `beforeSeq` 向上翻页 + 自适应轮询 + 悬停预热；支持发送图片/文件/视频、Markdown / HTTP `Range` 视频 / 音频 / 沙箱化 HTML 预览）与 **VM 实时浏览器画面**。
+  - 抽屉内建 **极速双向多媒体对话**（SQLite 本地快照 SWR 秒开 + SSE 静默刷新 + **Noise 隧道真多路复用** + 200 MiB 媒体磁盘 LRU 缓存 + 乐观发送 + `beforeSeq` 向上翻页 + 自适应轮询 + 悬停预热；支持发送图片/文件/视频、Markdown / HTTP `Range` 视频 / 音频 / 沙箱化 HTML 预览）、**原生连接器管理（「连接器」标签页：管理该 Muse 绑定的 Gmail / Calendar / GitHub / Slack / Notion 及自定义连接器的 OAuth 授权、多账号子账号、重连、Webhook 与断开）**与 **VM 实时浏览器画面**。
 - **多模型 AI 支持与 Pi 风格舰队主控智能体**：
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
   - 参考 **Pi Agent** 设计：支持 **一键提示词注入中心**（单号直注 / 全舰队批量注入 / `/模板别名` 快捷触发）、**按需加载 Skills 技能库**、**SQLite 持久化会话树与任意节点分叉 (`/tree` & Fork)**、**`/compact` 上下文压缩导出**与**运行中 Steering 实时纠偏**；

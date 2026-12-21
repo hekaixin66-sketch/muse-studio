@@ -4,6 +4,15 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-21
+
+### Added
+- **Phase G — Native Meta Muse Connectors Management (Gmail / Calendar / GitHub / Slack / Notion / Custom Connectors)**:
+  - **Python Gateway RPCs (`apps/server/python/muse_bridge.py`)**: Exposed native `muse-cli` connector routes over the multiplexed Noise Gateway: `connectors.list`, `connectors.get` (with multi-account `connectors.accounts`, `connectors.webhooks`, `connectors.permissions`, `connectors.connect_info`), `connectors.connect` (`accounts_link` for multi-account + OAuth URL extraction / API Key), `connectors.reconnect` (single & sub-account), `connectors.disconnect` (`accounts_unlink`), and `custom_connectors.list|register|delete`.
+  - **Server SWR Cache & REST API (`apps/server/src/drivers/muse/protocol.ts`, `fleet.ts`, `routes/app.ts`)**: Added SQLite SWR cache (`protocol_connectors_cache`), single-flight deduplication, `Server-Timing` header, automatic cache invalidation on mutations, and 8 `/api/accounts/:id/protocol/connectors*` + `custom-connectors*` endpoints.
+  - **Frontend Account Drawer 「连接器」 Tab (`apps/web/src/now.tsx`, `apps/web/src/api.ts`)**: Dedicated `ProtocolConnectorsPanel` inside every real `Protocol` Muse account drawer featuring search & status filters (`全部` / `已连接` / `需重连` / `未连接` / `自定义`), OAuth authorization popup & copyable banner, API Key connect box, multi-account sub-account link/reconnect/unlink, Webhook inspection, disconnect, and custom connector registration/deletion.
+  - **Integration Tests (`apps/server/test/phase_g_muse_connectors.test.ts`)**: Verified SWR cache & `Server-Timing`, multi-account details & webhooks, OAuth & API-Key connect/reconnect/disconnect, custom connector CRUD, and non-protocol driver guard.
+
 ## [0.6.0] - 2026-12-21
 
 ### Added & Optimized

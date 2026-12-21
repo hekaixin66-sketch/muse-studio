@@ -19,6 +19,10 @@ import type {
   DurableEvent,
   ImportMuseCookie,
   InjectPromptRequest,
+  ProtocolConnectorConnectRequest,
+  ProtocolConnectorDisconnectRequest,
+  ProtocolConnectorReconnectRequest,
+  ProtocolCustomConnectorRegisterRequest,
   ProtocolSendChat,
   SyncCursor,
   SystemCapabilities,
@@ -402,6 +406,61 @@ export class Fleet {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     return this.protocol.fetchBrowserPreview(id, taskId, sha256Hex)
+  }
+  async protocolConnectors(id: string, mode: 'swr' | 'live' = 'live') {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.listConnectors(id, mode)
+  }
+  async protocolConnectorDetail(id: string, connectorId: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.getConnectorDetail(id, connectorId)
+  }
+  async protocolConnectConnector(
+    id: string,
+    connectorId: string,
+    input: ProtocolConnectorConnectRequest,
+  ) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.connectConnector(id, connectorId, input)
+  }
+  async protocolReconnectConnector(
+    id: string,
+    connectorId: string,
+    input: ProtocolConnectorReconnectRequest,
+  ) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.reconnectConnector(id, connectorId, input)
+  }
+  async protocolDisconnectConnector(
+    id: string,
+    connectorId: string,
+    input: ProtocolConnectorDisconnectRequest,
+  ) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.disconnectConnector(id, connectorId, input)
+  }
+  async protocolCustomConnectors(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.listCustomConnectors(id)
+  }
+  async protocolRegisterCustomConnector(
+    id: string,
+    input: ProtocolCustomConnectorRegisterRequest,
+  ) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.registerCustomConnector(id, input)
+  }
+  async protocolDeleteCustomConnector(id: string, connectorId: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.deleteCustomConnector(id, connectorId)
   }
   async dispatchApiStatus(): Promise<DispatchApiStatus> {
     const hash = await this.prefs.vault.get('dispatch-api-key-hash')

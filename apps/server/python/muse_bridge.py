@@ -723,7 +723,8 @@ def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
 
     pooled = params.get("usePool", True) and not params.get("discoverIdentity")
     read_only = method in {"vm.health", "sessions.list", "chat.history", "approvals.list",
-                           "media.fetch", "computer.context", "computer.preview", "account.verify"}
+                           "media.fetch", "computer.context", "computer.preview", "account.verify",
+                           "connectors.list", "connectors.get", "custom_connectors.list"}
     for attempt in range(2):
         channel = _acquire_gateway(account_id, cookies, vm_id) if pooled else None
         if channel:
@@ -752,6 +753,72 @@ def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
             if not channel:
                 with contextlib.suppress(Exception):
                     gw.close()
+
+
+def _validate_connector_id(raw: Any) -> str:
+    cid = str(raw or "").strip()
+    if not cid or not re.fullmatch(r"[A-Za-z0-9_.:/@-]{1,128}", cid):
+        raise ValueError("非法的连接器 ID")
+    return cid
+
+
+def _extract_oauth_url(res: Any) -> str | None:
+    if not isinstance(res, dict):
+        return None
+    for k in (
+        "url",
+        "auth_url",
+        "authorize_url",
+        "authorization_url",
+        "redirect_url",
+        "connect_url",
+        "link_url",
+        "reconnect_url",
+        "oauth_url",
+    ):
+        v = res.get(k)
+        if isinstance(v, str) and v.strip().startswith(("http://", "https://")):
+            return v.strip()
+    for nested_key in ("data", "result", "oauth", "link"):
+        nested = res.get(nested_key)
+        if isinstance(nested, dict):
+            found = _extract_oauth_url(nested)
+            if found:
+                return found
+    return None
+
+
+def _normalize_connector_row(c: dict[str, Any], cid: str) -> dict[str, Any]:
+    raw_accounts = c.get("accounts") if isinstance(c.get("accounts"), list) else None
+    count = c.get("connected_account_count")
+    if count is None and raw_accounts is not None:
+        count = len(raw_accounts)
+    icon = c.get("icon_url") or c.get("icon")
+    cat = c.get("category") or c.get("group")
+    mgmt = c.get("management_kind")
+    return {
+        "id": cid,
+        "name": str(c.get("name") or c.get("title") or cid).strip(),
+        "state": str(c.get("state") or c.get("status") or "disconnected").strip(),
+        "needsReauth": bool(c.get("needs_reauth") or c.get("needsReauth")),
+        "supportsMultipleAccounts": bool(
+            c.get("supports_multiple_accounts") or c.get("supportsMultipleAccounts")
+        ),
+        "isCustom": bool(c.get("is_custom") or c.get("isCustom")),
+        "description": str(c.get("description") or "").strip(),
+        **({"category": str(cat).strip()} if isinstance(cat, str) and cat.strip() else {}),
+        **(
+            {"iconUrl": str(icon).strip()}
+            if isinstance(icon, str) and icon.strip().startswith(("http://", "https://"))
+            else {}
+        ),
+        **({"managementKind": str(mgmt).strip()} if isinstance(mgmt, str) and mgmt.strip() else {}),
+        **(
+            {"connectedAccountCount": max(0, int(count))}
+            if isinstance(count, (int, float)) and not isinstance(count, bool)
+            else {}
+        ),
+    }
 
 
 def _invoke(gw, method, params, info):
@@ -935,6 +1002,217 @@ def _invoke(gw, method, params, info):
             "size": len(data),
             "base64": base64.b64encode(data).decode("ascii"),
         }
+
+    if method == "connectors.list":
+        raw = gw.call_json("connectors.list", timeout=15)
+        rows = raw.get("connectors") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        connectors = []
+        for c in rows if isinstance(rows, list) else []:
+            if not isinstance(c, dict):
+                continue
+            cid = str(c.get("id") or c.get("connector_id") or "").strip()
+            if not cid:
+                continue
+            connectors.append(_normalize_connector_row(c, cid))
+        return {"connectors": connectors}
+
+    if method == "connectors.get":
+        cid = _validate_connector_id(params.get("connectorId"))
+        raw = gw.call_json("connectors.get", path_params={"id": cid}, timeout=15)
+        detail = _normalize_connector_row(raw if isinstance(raw, dict) else {}, cid)
+        accounts: list[dict[str, Any]] = []
+        if detail.get("supportsMultipleAccounts"):
+            with contextlib.suppress(Exception):
+                acc_raw = gw.call_json("connectors.accounts", path_params={"id": cid}, timeout=12)
+                acc_rows = acc_raw.get("accounts") if isinstance(acc_raw, dict) else acc_raw
+                for a in acc_rows if isinstance(acc_rows, list) else []:
+                    if not isinstance(a, dict):
+                        continue
+                    aid = str(a.get("account_id") or a.get("id") or "").strip()
+                    if not aid:
+                        continue
+                    accounts.append({
+                        "accountId": aid,
+                        "label": str(
+                            a.get("display_name") or a.get("label") or a.get("email") or a.get("name") or aid
+                        ).strip(),
+                        **(
+                            {"email": str(a["email"]).strip()}
+                            if isinstance(a.get("email"), str) and a.get("email").strip()
+                            else {}
+                        ),
+                        **(
+                            {"state": str(a["state"]).strip()}
+                            if isinstance(a.get("state"), str) and a.get("state").strip()
+                            else {}
+                        ),
+                        "needsReauth": bool(a.get("needs_reauth")),
+                    })
+        webhooks: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            wh_raw = gw.call_json("connectors.webhooks", path_params={"id": cid}, timeout=12)
+            wh_rows = (
+                wh_raw.get("webhooks") or wh_raw.get("sources")
+                if isinstance(wh_raw, dict)
+                else wh_raw
+            )
+            for w in wh_rows if isinstance(wh_rows, list) else []:
+                if not isinstance(w, dict):
+                    continue
+                wid = str(w.get("id") or w.get("binding_id") or w.get("source_id") or "").strip()
+                if not wid:
+                    continue
+                webhooks.append({
+                    "id": wid,
+                    **(
+                        {"sourceId": str(w["source_id"]).strip()}
+                        if isinstance(w.get("source_id"), str) and w.get("source_id").strip()
+                        else {}
+                    ),
+                    **(
+                        {"name": str(w.get("name") or w.get("title") or "").strip()}
+                        if (w.get("name") or w.get("title"))
+                        else {}
+                    ),
+                    **(
+                        {"status": str(w["status"]).strip()}
+                        if isinstance(w.get("status"), str) and w.get("status").strip()
+                        else {}
+                    ),
+                    **(
+                        {"bindingId": str(w["binding_id"]).strip()}
+                        if isinstance(w.get("binding_id"), str) and w.get("binding_id").strip()
+                        else {}
+                    ),
+                })
+        permissions = None
+        with contextlib.suppress(Exception):
+            permissions = gw.call_json("connectors.permissions", path_params={"id": cid}, timeout=10)
+        connect_info = None
+        with contextlib.suppress(Exception):
+            connect_info = gw.call_json("connectors.connect_info", path_params={"id": cid}, timeout=10)
+        return {
+            **detail,
+            "accounts": accounts,
+            "webhooks": webhooks,
+            **({"permissions": permissions} if permissions is not None else {}),
+            **({"connectInfo": connect_info} if connect_info is not None else {}),
+        }
+
+    if method == "connectors.connect":
+        cid = _validate_connector_id(params.get("connectorId"))
+        multi = bool(params.get("multiAccount"))
+        capabilities = str(params.get("capabilities") or "").strip()
+        extra_body = params.get("body") if isinstance(params.get("body"), dict) else {}
+        body: dict[str, Any] = dict(extra_body)
+        if params.get("apiKey"):
+            body.setdefault("api_key", str(params["apiKey"]))
+        if params.get("sessionId"):
+            body.setdefault("session_id", str(params["sessionId"]))
+        if multi:
+            res = gw.call_json(
+                "connectors.accounts_link",
+                path_params={"id": cid, "capabilities": capabilities},
+                body=body,
+                timeout=15,
+            )
+        else:
+            res = gw.call_json("connectors.connect", path_params={"id": cid}, body=body, timeout=15)
+        return {
+            "ok": True,
+            "connectorId": cid,
+            "url": _extract_oauth_url(res),
+            "status": str(res.get("state") or res.get("status") or "").strip() or None
+            if isinstance(res, dict)
+            else None,
+            "raw": res,
+        }
+
+    if method == "connectors.reconnect":
+        cid = _validate_connector_id(params.get("connectorId"))
+        conn_account = str(params.get("connectorAccountId") or "").strip()
+        body = {"session_id": str(params["sessionId"])} if params.get("sessionId") else {}
+        if conn_account:
+            res = gw.call_json(
+                "connectors.accounts_reconnect",
+                path_params={"id": cid, "account_id": conn_account},
+                body=body,
+                timeout=15,
+            )
+        else:
+            res = gw.call_json("connectors.reconnect", path_params={"id": cid}, body=body, timeout=15)
+        return {
+            "ok": True,
+            "connectorId": cid,
+            "url": _extract_oauth_url(res),
+            "status": str(res.get("state") or res.get("status") or "").strip() or None
+            if isinstance(res, dict)
+            else None,
+            "raw": res,
+        }
+
+    if method == "connectors.disconnect":
+        cid = _validate_connector_id(params.get("connectorId"))
+        conn_account = str(params.get("connectorAccountId") or "").strip()
+        if conn_account:
+            res = gw.call_json(
+                "connectors.accounts_unlink",
+                path_params={"id": cid, "account_id": conn_account},
+                body={},
+                timeout=15,
+            )
+        else:
+            res = gw.call_json("connectors.disconnect", path_params={"id": cid}, body={}, timeout=15)
+        return {
+            "ok": True,
+            "connectorId": cid,
+            "url": None,
+            "status": "disconnected",
+            "raw": res,
+        }
+
+    if method == "custom_connectors.list":
+        res = gw.call_json("custom_connectors.list", body={}, timeout=15)
+        return {"raw": res}
+
+    if method == "custom_connectors.register":
+        payload = params.get("payload") if isinstance(params.get("payload"), dict) else {}
+        body = dict(payload)
+        for src, dst in (
+            ("name", "name"),
+            ("url", "url"),
+            ("description", "description"),
+            ("authType", "auth_type"),
+            ("apiKey", "api_key"),
+            ("oauthClientId", "client_id"),
+            ("oauthClientSecret", "client_secret"),
+            ("authorizationUrl", "authorization_url"),
+            ("tokenUrl", "token_url"),
+            ("scopes", "scopes"),
+            ("headers", "headers"),
+        ):
+            if params.get(src) is not None and dst not in body:
+                body[dst] = params[src]
+        res = gw.call_json("custom_connectors.register", body=body, timeout=20)
+        cid = str(
+            (res.get("id") or res.get("connector_id") or body.get("name") or "")
+            if isinstance(res, dict)
+            else (body.get("name") or "")
+        ).strip()
+        return {
+            "ok": True,
+            "connectorId": cid or "custom",
+            "url": _extract_oauth_url(res),
+            "status": str(res.get("state") or res.get("status") or "registered").strip()
+            if isinstance(res, dict)
+            else "registered",
+            "raw": res,
+        }
+
+    if method == "custom_connectors.delete":
+        cid = _validate_connector_id(params.get("connectorId"))
+        res = gw.call_json("custom_connectors.delete", body={"id": cid, "connector_id": cid}, timeout=15)
+        return {"ok": True, "connectorId": cid, "url": None, "status": "deleted", "raw": res}
 
     raise ValueError(f"unknown method: {method}")
 

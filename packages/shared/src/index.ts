@@ -859,6 +859,102 @@ export const ProtocolCancelChat = z.object({
 })
 export type ProtocolCancelChat = z.infer<typeof ProtocolCancelChat>
 
+export const ProtocolConnectorSummary = z.object({
+  id: z.string().min(1),
+  name: z.string(),
+  state: z.string(),
+  needsReauth: z.boolean().default(false),
+  supportsMultipleAccounts: z.boolean().default(false),
+  isCustom: z.boolean().default(false),
+  description: z.string().default(''),
+  category: z.string().optional(),
+  iconUrl: z.string().optional(),
+  managementKind: z.string().optional(),
+  connectedAccountCount: z.number().int().nonnegative().optional(),
+})
+export type ProtocolConnectorSummary = z.infer<typeof ProtocolConnectorSummary>
+
+export const ProtocolConnectorListResponse = z.object({
+  connectors: z.array(ProtocolConnectorSummary),
+  cached: z.boolean().optional(),
+  stale: z.boolean().optional(),
+  syncedAt: z.string().nullable().optional(),
+})
+export type ProtocolConnectorListResponse = z.infer<typeof ProtocolConnectorListResponse>
+
+export const ProtocolConnectorAccount = z.object({
+  accountId: z.string(),
+  label: z.string(),
+  email: z.string().optional(),
+  state: z.string().optional(),
+  needsReauth: z.boolean().optional(),
+})
+export type ProtocolConnectorAccount = z.infer<typeof ProtocolConnectorAccount>
+
+export const ProtocolConnectorWebhook = z.object({
+  id: z.string(),
+  sourceId: z.string().optional(),
+  name: z.string().optional(),
+  status: z.string().optional(),
+  bindingId: z.string().optional(),
+})
+export type ProtocolConnectorWebhook = z.infer<typeof ProtocolConnectorWebhook>
+
+export const ProtocolConnectorDetail = ProtocolConnectorSummary.extend({
+  accounts: z.array(ProtocolConnectorAccount).default([]),
+  webhooks: z.array(ProtocolConnectorWebhook).default([]),
+  permissions: z.unknown().optional(),
+  connectInfo: z.unknown().optional(),
+})
+export type ProtocolConnectorDetail = z.infer<typeof ProtocolConnectorDetail>
+
+export const ProtocolConnectorConnectRequest = z.object({
+  capabilities: z.string().trim().max(500).optional(),
+  apiKey: z.string().trim().max(4096).optional(),
+  multiAccount: z.boolean().optional(),
+  sessionId: z.string().trim().max(128).optional(),
+  body: z.record(z.unknown()).optional(),
+})
+export type ProtocolConnectorConnectRequest = z.infer<typeof ProtocolConnectorConnectRequest>
+
+export const ProtocolConnectorReconnectRequest = z.object({
+  connectorAccountId: z.string().trim().max(256).optional(),
+  sessionId: z.string().trim().max(128).optional(),
+})
+export type ProtocolConnectorReconnectRequest = z.infer<typeof ProtocolConnectorReconnectRequest>
+
+export const ProtocolConnectorDisconnectRequest = z.object({
+  connectorAccountId: z.string().trim().max(256).optional(),
+})
+export type ProtocolConnectorDisconnectRequest = z.infer<typeof ProtocolConnectorDisconnectRequest>
+
+export const ProtocolConnectorActionResponse = z.object({
+  ok: z.boolean(),
+  connectorId: z.string(),
+  url: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
+  raw: z.unknown().optional(),
+})
+export type ProtocolConnectorActionResponse = z.infer<typeof ProtocolConnectorActionResponse>
+
+export const ProtocolCustomConnectorRegisterRequest = z.object({
+  name: z.string().trim().min(1).max(120),
+  url: z.string().trim().max(1000).optional(),
+  description: z.string().trim().max(500).optional(),
+  authType: z.enum(['oauth', 'api_key', 'none']).optional(),
+  apiKey: z.string().trim().max(4096).optional(),
+  oauthClientId: z.string().trim().max(512).optional(),
+  oauthClientSecret: z.string().trim().max(4096).optional(),
+  authorizationUrl: z.string().trim().max(1000).optional(),
+  tokenUrl: z.string().trim().max(1000).optional(),
+  scopes: z.array(z.string().trim().min(1).max(120)).max(50).optional(),
+  headers: z.record(z.string().max(1000)).optional(),
+  payload: z.record(z.unknown()).optional(),
+})
+export type ProtocolCustomConnectorRegisterRequest = z.infer<
+  typeof ProtocolCustomConnectorRegisterRequest
+>
+
 export const LlmTestRequest = z.object({
   baseUrl: z.string().url().optional(),
   model: z.string().trim().min(1).max(120).optional(),

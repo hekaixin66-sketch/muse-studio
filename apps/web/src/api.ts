@@ -5,6 +5,13 @@ import type {
   ProtocolChatBootstrap,
   ProtocolChatEvent,
   ProtocolChatHistory,
+  ProtocolConnectorActionResponse,
+  ProtocolConnectorConnectRequest,
+  ProtocolConnectorDetail,
+  ProtocolConnectorDisconnectRequest,
+  ProtocolConnectorListResponse,
+  ProtocolConnectorReconnectRequest,
+  ProtocolCustomConnectorRegisterRequest,
   ProtocolSession,
 } from '@muse/shared'
 import { api, client } from './common'
@@ -307,4 +314,72 @@ export function prefetchProtocolChat(accountId: string): void {
   } catch {
     // Best-effort warm-up only; swallow any synchronous error.
   }
+}
+
+/* ---------------------------------------------------------------------------- *
+ * Native Meta Muse Connectors (Gmail / GitHub / Slack / Notion / Custom OAuth & MCP)
+ * ---------------------------------------------------------------------------- */
+
+export function protocolConnectors(accountId: string, mode: 'swr' | 'live' = 'swr') {
+  const qs = mode ? `?mode=${mode}` : ''
+  return api<ProtocolConnectorListResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/connectors${qs}`,
+  )
+}
+
+export function protocolConnectorDetail(accountId: string, connectorId: string) {
+  return api<ProtocolConnectorDetail>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/connectors/${encodeURIComponent(connectorId)}`,
+  )
+}
+
+export function protocolConnectConnector(
+  accountId: string,
+  connectorId: string,
+  input: ProtocolConnectorConnectRequest = {},
+) {
+  return api<ProtocolConnectorActionResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/connectors/${encodeURIComponent(connectorId)}/connect`,
+    input,
+  )
+}
+
+export function protocolReconnectConnector(
+  accountId: string,
+  connectorId: string,
+  input: ProtocolConnectorReconnectRequest = {},
+) {
+  return api<ProtocolConnectorActionResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/connectors/${encodeURIComponent(connectorId)}/reconnect`,
+    input,
+  )
+}
+
+export function protocolDisconnectConnector(
+  accountId: string,
+  connectorId: string,
+  input: ProtocolConnectorDisconnectRequest = {},
+) {
+  return api<ProtocolConnectorActionResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/connectors/${encodeURIComponent(connectorId)}/disconnect`,
+    input,
+  )
+}
+
+export function protocolRegisterCustomConnector(
+  accountId: string,
+  input: ProtocolCustomConnectorRegisterRequest,
+) {
+  return api<ProtocolConnectorActionResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/custom-connectors`,
+    input,
+  )
+}
+
+export function protocolDeleteCustomConnector(accountId: string, connectorId: string) {
+  return api<ProtocolConnectorActionResponse>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/custom-connectors/${encodeURIComponent(connectorId)}`,
+    undefined,
+    'DELETE',
+  )
 }

@@ -93,7 +93,7 @@ pnpm setup:python
 1. **独立浏览器登录**（桌面端可用）：自动发现本机 Chrome / Edge / Chromium / Brave，为每个账号启动隔离 Profile 窗口完成登录，完成后自动同步会话并关闭窗口（零常驻浏览器）；
 2. **手动导入 Cookie**（全平台可用，无桌面 Linux VPS 自动默认展开）：在任意有桌面的设备登录 `muse.ai` 后复制 Cookie 粘贴导入，即可完成跨平台接管。
 
-接入成功后，在账号抽屉中即可直接进行 **极速实时对话**（基于 SQLite 快照 SWR 秒开、Noise 多路复用并发通道、`vmId`/Token 复用与滑动长连接保活、200 MiB 本地媒体磁盘缓存 `data/media-cache/`、乐观发送与 `beforeSeq` 向上翻页；支持 Markdown、图片、视频 HTTP `Range` 播放、音频及沙箱 HTML 预览）和查看 **VM 实时浏览器画面**。接口均输出标准 `Server-Timing` 响应头便于排查延迟。
+接入成功后，在账号抽屉中即可直接进行 **极速实时对话**（基于 SQLite 快照 SWR 秒开、Noise 多路复用并发通道、`vmId`/Token 复用与滑动长连接保活、200 MiB 本地媒体磁盘缓存 `data/media-cache/`、乐观发送与 `beforeSeq` 向上翻页；支持 Markdown、图片、视频 HTTP `Range` 播放、音频及沙箱 HTML 预览）、**原生连接器管理**（在「连接器」标签页查看/搜索并管理该 Muse 绑定的 Gmail、Calendar、GitHub、Notion、Slack 及自定义连接器，支持 OAuth 一键授权/重连、API Key 连接、多账号管理、Webhook 查看与断开）和查看 **VM 实时浏览器画面**。接口均输出标准 `Server-Timing` 响应头便于排查延迟。
 
 ## 4. AI 模型配置与智能分片
 

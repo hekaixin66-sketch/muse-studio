@@ -14,6 +14,14 @@ import type {
   ProtocolBrowserTask,
   ProtocolChatBootstrap,
   ProtocolChatHistory,
+  ProtocolConnectorActionResponse,
+  ProtocolConnectorConnectRequest,
+  ProtocolConnectorDetail,
+  ProtocolConnectorDisconnectRequest,
+  ProtocolConnectorListResponse,
+  ProtocolConnectorReconnectRequest,
+  ProtocolConnectorSummary,
+  ProtocolCustomConnectorRegisterRequest,
   ProtocolSendChat,
   ProtocolSession,
   ProxyTestRequest,
@@ -131,6 +139,7 @@ export class RealProtocolDriver implements MuseDriver {
   private readonly hub?: Hub
   private readonly sessionReads = new Map<string, Promise<Sessions>>()
   private readonly historyReads = new Map<string, Promise<History>>()
+  private readonly connectorReads = new Map<string, Promise<ProtocolConnectorListResponse>>()
   private mediaCache = new Map<string, { buffer: Buffer; mime: string; at: number }>()
 
   constructor(
@@ -158,6 +167,9 @@ export class RealProtocolDriver implements MuseDriver {
       CREATE TABLE IF NOT EXISTS protocol_chat_cache(
         accountId TEXT NOT NULL, sessionId TEXT NOT NULL, eventsJson TEXT NOT NULL,
         maxSeq INTEGER NOT NULL DEFAULT 0, updatedAt TEXT NOT NULL, PRIMARY KEY(accountId, sessionId)
+      );
+      CREATE TABLE IF NOT EXISTS protocol_connectors_cache(
+        accountId TEXT PRIMARY KEY, connectorsJson TEXT NOT NULL, updatedAt TEXT NOT NULL
       );
     `)
   }
@@ -1269,9 +1281,223 @@ export class RealProtocolDriver implements MuseDriver {
     return { buffer, mime }
   }
 
+  private cachedConnectors(accountId: string): {
+    connectors: ProtocolConnectorSummary[]
+    updatedAt: string
+  } | null {
+    const row = this.db.one<{ connectorsJson: string; updatedAt: string }>(
+      'SELECT connectorsJson, updatedAt FROM protocol_connectors_cache WHERE accountId=?',
+      accountId,
+    )
+    if (!row) return null
+    try {
+      const list = JSON.parse(row.connectorsJson)
+      if (!Array.isArray(list)) return null
+      return { connectors: list as ProtocolConnectorSummary[], updatedAt: row.updatedAt }
+    } catch {
+      return null
+    }
+  }
+
+  private invalidateConnectorsCache(accountId: string) {
+    this.db.run('DELETE FROM protocol_connectors_cache WHERE accountId=?', accountId)
+  }
+
+  async listConnectors(
+    accountId: string,
+    mode: 'swr' | 'live' = 'live',
+  ): Promise<ProtocolConnectorListResponse> {
+    if (mode === 'swr') {
+      const cached = this.cachedConnectors(accountId)
+      if (cached) {
+        const stale = Date.now() - Date.parse(cached.updatedAt) > 15_000
+        if (stale) {
+          void this.fetchConnectorsLive(accountId).catch(() => {})
+        }
+        return {
+          connectors: cached.connectors,
+          cached: true,
+          stale,
+          syncedAt: cached.updatedAt,
+        }
+      }
+    }
+    return this.fetchConnectorsLive(accountId)
+  }
+
+  private fetchConnectorsLive(accountId: string): Promise<ProtocolConnectorListResponse> {
+    const existing = this.connectorReads.get(accountId)
+    if (existing) return existing
+    const p = (async (): Promise<ProtocolConnectorListResponse> => {
+      const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+      const res = await this.bridge.call<{ connectors: ProtocolConnectorSummary[] }>(
+        proxyUrl,
+        'connectors.list',
+        { accountId, cookies, vmId: row.vmId ?? undefined },
+        20_000,
+      )
+      const connectors = [...(res.connectors ?? [])].sort((a, b) => {
+        const rank = (c: ProtocolConnectorSummary) =>
+          c.needsReauth ? 0 : c.state === 'connected' ? 1 : c.isCustom ? 2 : 3
+        const diff = rank(a) - rank(b)
+        return diff !== 0 ? diff : a.name.localeCompare(b.name)
+      })
+      const syncedAt = now()
+      if (this.current(row)) {
+        await this.db.write(() => {
+          this.db.run(
+            `INSERT INTO protocol_connectors_cache(accountId,connectorsJson,updatedAt)
+             VALUES(?,?,?)
+             ON CONFLICT(accountId) DO UPDATE SET connectorsJson=excluded.connectorsJson, updatedAt=excluded.updatedAt`,
+            accountId,
+            JSON.stringify(connectors),
+            syncedAt,
+          )
+        })
+      }
+      return { connectors, cached: false, stale: false, syncedAt }
+    })().finally(() => {
+      if (this.connectorReads.get(accountId) === p) this.connectorReads.delete(accountId)
+    })
+    this.connectorReads.set(accountId, p)
+    return p
+  }
+
+  async getConnectorDetail(accountId: string, connectorId: string): Promise<ProtocolConnectorDetail> {
+    const cid = connectorId.trim()
+    if (!cid || !/^[A-Za-z0-9_.:/@-]{1,128}$/.test(cid)) throw new Error('非法的连接器 ID')
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    return this.bridge.call<ProtocolConnectorDetail>(
+      proxyUrl,
+      'connectors.get',
+      { accountId, cookies, vmId: row.vmId ?? undefined, connectorId: cid },
+      20_000,
+    )
+  }
+
+  async connectConnector(
+    accountId: string,
+    connectorId: string,
+    input: ProtocolConnectorConnectRequest,
+  ): Promise<ProtocolConnectorActionResponse> {
+    const cid = connectorId.trim()
+    if (!cid || !/^[A-Za-z0-9_.:/@-]{1,128}$/.test(cid)) throw new Error('非法的连接器 ID')
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const res = await this.bridge.call<ProtocolConnectorActionResponse>(
+      proxyUrl,
+      'connectors.connect',
+      {
+        accountId,
+        cookies,
+        vmId: row.vmId ?? undefined,
+        connectorId: cid,
+        ...(input.capabilities ? { capabilities: input.capabilities } : {}),
+        ...(input.apiKey ? { apiKey: input.apiKey } : {}),
+        ...(input.multiAccount ? { multiAccount: true } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.body ? { body: input.body } : {}),
+      },
+      20_000,
+    )
+    this.invalidateConnectorsCache(accountId)
+    return res
+  }
+
+  async reconnectConnector(
+    accountId: string,
+    connectorId: string,
+    input: ProtocolConnectorReconnectRequest,
+  ): Promise<ProtocolConnectorActionResponse> {
+    const cid = connectorId.trim()
+    if (!cid || !/^[A-Za-z0-9_.:/@-]{1,128}$/.test(cid)) throw new Error('非法的连接器 ID')
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const res = await this.bridge.call<ProtocolConnectorActionResponse>(
+      proxyUrl,
+      'connectors.reconnect',
+      {
+        accountId,
+        cookies,
+        vmId: row.vmId ?? undefined,
+        connectorId: cid,
+        ...(input.connectorAccountId ? { connectorAccountId: input.connectorAccountId } : {}),
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+      },
+      20_000,
+    )
+    this.invalidateConnectorsCache(accountId)
+    return res
+  }
+
+  async disconnectConnector(
+    accountId: string,
+    connectorId: string,
+    input: ProtocolConnectorDisconnectRequest,
+  ): Promise<ProtocolConnectorActionResponse> {
+    const cid = connectorId.trim()
+    if (!cid || !/^[A-Za-z0-9_.:/@-]{1,128}$/.test(cid)) throw new Error('非法的连接器 ID')
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const res = await this.bridge.call<ProtocolConnectorActionResponse>(
+      proxyUrl,
+      'connectors.disconnect',
+      {
+        accountId,
+        cookies,
+        vmId: row.vmId ?? undefined,
+        connectorId: cid,
+        ...(input.connectorAccountId ? { connectorAccountId: input.connectorAccountId } : {}),
+      },
+      20_000,
+    )
+    this.invalidateConnectorsCache(accountId)
+    return res
+  }
+
+  async listCustomConnectors(accountId: string): Promise<{ raw: unknown }> {
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    return this.bridge.call<{ raw: unknown }>(
+      proxyUrl,
+      'custom_connectors.list',
+      { accountId, cookies, vmId: row.vmId ?? undefined },
+      20_000,
+    )
+  }
+
+  async registerCustomConnector(
+    accountId: string,
+    input: ProtocolCustomConnectorRegisterRequest,
+  ): Promise<ProtocolConnectorActionResponse> {
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const res = await this.bridge.call<ProtocolConnectorActionResponse>(
+      proxyUrl,
+      'custom_connectors.register',
+      { accountId, cookies, vmId: row.vmId ?? undefined, ...input },
+      25_000,
+    )
+    this.invalidateConnectorsCache(accountId)
+    return res
+  }
+
+  async deleteCustomConnector(
+    accountId: string,
+    connectorId: string,
+  ): Promise<ProtocolConnectorActionResponse> {
+    const cid = connectorId.trim()
+    if (!cid || !/^[A-Za-z0-9_.:/@-]{1,128}$/.test(cid)) throw new Error('非法的连接器 ID')
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const res = await this.bridge.call<ProtocolConnectorActionResponse>(
+      proxyUrl,
+      'custom_connectors.delete',
+      { accountId, cookies, vmId: row.vmId ?? undefined, connectorId: cid },
+      20_000,
+    )
+    this.invalidateConnectorsCache(accountId)
+    return res
+  }
+
   private async clearCaches(accountId: string) {
     this.db.run('DELETE FROM protocol_sessions_cache WHERE accountId=?', accountId)
     this.db.run('DELETE FROM protocol_chat_cache WHERE accountId=?', accountId)
+    this.db.run('DELETE FROM protocol_connectors_cache WHERE accountId=?', accountId)
     for (const key of this.mediaCache.keys()) {
       if (key.startsWith(`media:${accountId}:`) || key.startsWith(`preview:${accountId}:`))
         this.mediaCache.delete(key)

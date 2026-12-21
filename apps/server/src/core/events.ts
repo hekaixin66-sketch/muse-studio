@@ -46,6 +46,7 @@ export function reduce(state: State, event: DurableEvent): State {
 export class Hub {
   private listeners = new Set<(e: SSEEvent) => void>()
   private streams = new Map<string, { taskId: string; text: string }>()
+  private chatUpdates = new Map<string, Extract<SSEEvent, { type: 'protocol_chat' }>>()
   private dirty = new Set<string>()
   private snapshotTimer?: NodeJS.Timeout
   private dailyTimer?: NodeJS.Timeout
@@ -55,6 +56,8 @@ export class Hub {
       if (stream) this.emit({ type: 'stream', accountId, ...stream })
     }
     this.dirty.clear()
+    for (const event of this.chatUpdates.values()) this.emit(event)
+    this.chatUpdates.clear()
   }, 120)
   private heartbeat = setInterval(() => this.emit({ type: 'heartbeat', at: now() }), 10000)
   constructor(private accounts: () => Account[]) {}
@@ -91,7 +94,21 @@ export class Hub {
     })
     this.dirty.add(event.accountId)
   }
+  protocolChat(accountId: string, sessionId: string, maxSeq: number) {
+    if (!this.listeners.size) return
+    const key = JSON.stringify([accountId, sessionId])
+    this.chatUpdates.set(key, {
+      type: 'protocol_chat',
+      accountId,
+      sessionId,
+      maxSeq: Math.max(this.chatUpdates.get(key)?.maxSeq ?? 0, maxSeq),
+      updatedAt: now(),
+    })
+  }
   clearStream(accountId: string) {
+    for (const [key, event] of this.chatUpdates) {
+      if (event.accountId === accountId) this.chatUpdates.delete(key)
+    }
     this.streams.delete(accountId)
     this.dirty.delete(accountId)
   }

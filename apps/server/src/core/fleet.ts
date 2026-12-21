@@ -53,6 +53,7 @@ export type Options = {
   vault?: Vault
   mock?: MockDriver
   bridge?: BridgeTransport
+  mediaCacheBytes?: number
   background?: boolean
   jitter?: number
   seed?: boolean
@@ -100,8 +101,11 @@ export class Fleet {
     this.prefs = new Preferences(join(dir, 'settings.json'), vault)
     this.proxyPrefs = new ProxyPreferences(dir, vault)
     this.mock = options.mock ?? new MockDriver(dir)
+    this.hub = new Hub(() => this.accounts())
     this.protocol = new RealProtocolDriver(vault, this.db, this.proxyPrefs, dir, {
       bridge: options.bridge,
+      hub: this.hub,
+      mediaCacheBytes: options.mediaCacheBytes,
       uploads: this.uploads,
     })
     this.connector = new ConnectorDriver(vault, this.db, options.connectorLeaseMs ?? 60_000)
@@ -110,7 +114,6 @@ export class Fleet {
       protocol: this.protocol,
       connector: this.connector,
     })
-    this.hub = new Hub(() => this.accounts())
     this.journal = new Journal(this.db, this.hub)
     this.dispatch = new Dispatcher(this.journal, this.registry, options.jitter, this.uploads)
     this.activity = new ActivityEngine(this.db, () => this.prefs.value.timezone)
@@ -306,15 +309,26 @@ export class Fleet {
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     return this.protocol.getAccountInfo(id)
   }
-  async protocolSessions(id: string) {
+  async protocolSessions(id: string, mode: 'swr' | 'live' = 'live') {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
-    return this.protocol.listSessions(id)
+    return this.protocol.listSessions(id, mode)
   }
-  async protocolChatHistory(id: string, sessionId?: string, limit = 40) {
+  async protocolChatBootstrap(id: string, sessionId?: string, limit = 20) {
     const a = this.registry.get(id)
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
-    return this.protocol.getChatHistory(id, sessionId, limit)
+    return this.protocol.getChatBootstrap(id, sessionId, limit)
+  }
+  async protocolChatHistory(
+    id: string,
+    sessionId?: string,
+    limit = 40,
+    beforeSeq?: number,
+    mode: 'swr' | 'live' = 'live',
+  ) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return this.protocol.getChatHistory(id, sessionId, limit, beforeSeq, mode)
   }
   protocolSendChat(id: string, text: string, sessionId?: string) {
     return this.sendProtocolChat(id, { text, sessionId })

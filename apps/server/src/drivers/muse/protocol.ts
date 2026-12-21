@@ -12,6 +12,7 @@ import type {
   MuseEvent,
   ProtocolAccountInfo,
   ProtocolBrowserTask,
+  ProtocolChatBootstrap,
   ProtocolChatHistory,
   ProtocolSendChat,
   ProtocolSession,
@@ -20,6 +21,8 @@ import type {
   SyncCursor,
   SyncResult,
 } from '@muse/shared'
+import type { Hub } from '../../core/events.js'
+import { MediaDiskCache } from './media-cache.js'
 import type { UploadStore } from '../../core/uploads.js'
 import type { Store } from '../../db/store.js'
 import type { Vault } from '../../vault/index.js'
@@ -101,6 +104,21 @@ interface BridgeApprovalItem {
   url: string
 }
 
+type History = Required<ProtocolChatHistory>
+type Sessions = Pick<ProtocolChatBootstrap, 'sessions' | 'activeSessionId' | 'cached' | 'stale' | 'syncedAt'>
+type Snapshot = { eventsJson: string; maxSeq: number; updatedAt: string }
+
+const stale = (at: string) => Date.now() - Date.parse(at) > 2000
+const pageSize = (limit: number) => Math.max(1, Math.min(100, Math.trunc(limit)))
+
+function singleFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => Promise<T>) {
+  const running = map.get(key)
+  if (running) return running
+  const promise = run().finally(() => map.delete(key))
+  map.set(key, promise)
+  return promise
+}
+
 export class RealProtocolDriver implements MuseDriver {
   readonly bridge: BridgeTransport
   readonly browser: BrowserLoginManager
@@ -109,6 +127,10 @@ export class RealProtocolDriver implements MuseDriver {
     string,
     { attempt: string; approvalsAt?: number; stepAt?: number; stepId?: string }
   >()
+  private readonly disk: MediaDiskCache
+  private readonly hub?: Hub
+  private readonly sessionReads = new Map<string, Promise<Sessions>>()
+  private readonly historyReads = new Map<string, Promise<History>>()
   private mediaCache = new Map<string, { buffer: Buffer; mime: string; at: number }>()
 
   constructor(
@@ -116,11 +138,28 @@ export class RealProtocolDriver implements MuseDriver {
     readonly db: Store,
     readonly proxyPrefs: ProxyPreferences,
     dir: string,
-    opts?: { bridge?: BridgeTransport; browser?: BrowserLoginManager; uploads?: UploadStore },
+    opts?: {
+      bridge?: BridgeTransport
+      browser?: BrowserLoginManager
+      uploads?: UploadStore
+      hub?: Hub
+      mediaCacheBytes?: number
+    },
   ) {
     this.bridge = opts?.bridge ?? new BridgePool()
     this.browser = opts?.browser ?? new BrowserLoginManager(dir)
     this.uploads = opts?.uploads
+    this.hub = opts?.hub
+    this.disk = new MediaDiskCache(dir, opts?.mediaCacheBytes)
+    this.db.db.exec(`
+      CREATE TABLE IF NOT EXISTS protocol_sessions_cache(
+        accountId TEXT PRIMARY KEY, sessionsJson TEXT NOT NULL, updatedAt TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS protocol_chat_cache(
+        accountId TEXT NOT NULL, sessionId TEXT NOT NULL, eventsJson TEXT NOT NULL,
+        maxSeq INTEGER NOT NULL DEFAULT 0, updatedAt TEXT NOT NULL, PRIMARY KEY(accountId, sessionId)
+      );
+    `)
   }
 
   capabilities() {
@@ -311,7 +350,7 @@ export class RealProtocolDriver implements MuseDriver {
     }>(
       effectiveProxyUrl,
       'account.verify',
-      { accountId, cookies: normalized.header },
+      { accountId, cookies: normalized.header, vmId: row.vmId ?? undefined, discoverIdentity: true },
       35_000,
     )
 
@@ -353,6 +392,7 @@ export class RealProtocolDriver implements MuseDriver {
       )
     }, true)
 
+    await this.clearCaches(accountId)
     return this.getAccountInfo(accountId)
   }
 
@@ -361,8 +401,10 @@ export class RealProtocolDriver implements MuseDriver {
     let proxyUrl = ''
     let proxyDisplay = '本地直连'
 
+    let vmId: string | undefined
     if (req.accountId) {
       const row = this.getOrCreateRow(req.accountId)
+      vmId = row.vmId ?? undefined
       const eff = await this.proxyPrefs.resolveEffective(row.proxyMode, req.accountId)
       mode = eff.mode
       proxyUrl = eff.proxyUrl
@@ -388,7 +430,7 @@ export class RealProtocolDriver implements MuseDriver {
         museReachable: boolean
         latencyMs: number
         exitIp?: string | null
-      }>(proxyUrl, 'proxy.test', {}, 20_000)
+      }>(proxyUrl, 'proxy.test', { vmId }, 20_000)
       return {
         ok: Boolean(res.ok),
         mode,
@@ -410,12 +452,12 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async connect(accountId: string): Promise<void> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const verified = await this.bridge.call<{
       ok: boolean
       vmId?: string | null
       remoteIdentity?: string | null
-    }>(proxyUrl, 'account.verify', { accountId, cookies }, 35_000)
+    }>(proxyUrl, 'account.verify', { accountId, cookies, vmId: row.vmId ?? undefined }, 35_000)
     if (!verified?.ok) throw new BridgeError('AUTH_EXPIRED', 'Muse 网关健康检查失败')
     await this.db.write(() => {
       this.db.run(
@@ -499,6 +541,7 @@ export class RealProtocolDriver implements MuseDriver {
       {
         accountId: request.accountId,
         cookies,
+        vmId: row.vmId ?? undefined,
         title: `Muse Fleet · ${request.taskId.slice(0, 8)}`,
       },
       25_000,
@@ -534,7 +577,7 @@ export class RealProtocolDriver implements MuseDriver {
     const baseHist = await this.bridge.call<{ maxSeq: number }>(
       proxyUrl,
       'chat.history',
-      { accountId: request.accountId, cookies, sessionId, limit: 1 },
+      { accountId: request.accountId, cookies, vmId: row.vmId ?? undefined, sessionId, limit: 1 },
       20_000,
     )
     const baselineSeq = Number(baseHist.maxSeq ?? 0)
@@ -549,14 +592,14 @@ export class RealProtocolDriver implements MuseDriver {
       )
     }, true)
 
-    return { cookies, proxyUrl, sessionId, baselineSeq, nodeId: row.nodeId, upload }
+    return { cookies, proxyUrl, sessionId, baselineSeq, row, upload }
   }
 
   private async sendOnce(
     request: DispatchRequest,
     prepared: Awaited<ReturnType<RealProtocolDriver['prepareDispatch']>>,
   ): Promise<DispatchReceipt> {
-    const { cookies, proxyUrl, sessionId, baselineSeq, nodeId, upload } = prepared
+    const { cookies, proxyUrl, sessionId, baselineSeq, row, upload } = prepared
     // 4. Strictly single-shot chat.send (ZERO automatic retry)
     await this.bridge.call<{ sent: boolean }>(
       proxyUrl,
@@ -564,9 +607,10 @@ export class RealProtocolDriver implements MuseDriver {
       {
         accountId: request.accountId,
         cookies,
+        vmId: row.vmId ?? undefined,
         sessionId,
         text: request.instruction,
-        nodeId,
+        nodeId: row.nodeId,
         ...upload.params,
       },
       upload.timeoutMs,
@@ -577,7 +621,7 @@ export class RealProtocolDriver implements MuseDriver {
       const hist = await this.bridge.call<{ events: BridgeHistoryEvent[]; maxSeq: number }>(
         proxyUrl,
         'chat.history',
-        { accountId: request.accountId, cookies, sessionId, limit: 15 },
+        { accountId: request.accountId, cookies, vmId: row.vmId ?? undefined, sessionId, limit: 15 },
         15_000,
       )
       const userEcho = this.findMatchingUserEcho(
@@ -633,8 +677,6 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async reconcile(accountId: string, cursor?: SyncCursor): Promise<SyncResult> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
-
     // Find latest active / delivery_uncertain attempt for this account
     const active = this.db.one<
       ProtocolAttemptRow & { taskExecution: string; instruction: string; batchId: string }
@@ -651,8 +693,14 @@ export class RealProtocolDriver implements MuseDriver {
 
     if (!active || !active.sessionId) {
       this.polls.delete(accountId)
+      const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
       // Still probe VM health so stale accounts reconcile cleanly
-      await this.bridge.call(proxyUrl, 'vm.health', { accountId, cookies }, 15_000)
+      await this.bridge.call(
+        proxyUrl,
+        'vm.health',
+        { accountId, cookies, vmId: row.vmId ?? undefined },
+        15_000,
+      )
       return {
         events: [],
         cursor: cursor ?? { conversationId: 'main', position: 0 },
@@ -668,12 +716,14 @@ export class RealProtocolDriver implements MuseDriver {
       this.polls.set(accountId, poll)
     }
     const baselineSeq = active.baselineSeq ?? 0
-    const hist = await this.bridge.call<{ events: BridgeHistoryEvent[]; maxSeq: number }>(
-      proxyUrl,
-      'chat.history',
-      { accountId, cookies, sessionId, limit: 50 },
-      20_000,
-    )
+    const [hist] = await Promise.all([
+      this.getChatHistory(accountId, sessionId, 50),
+      // Seed the session list for a newly dispatched side chat, without making
+      // delivery reconciliation depend on this optional read.
+      this.cachedSessions(accountId)?.sessions.some((s) => s.sessionId === sessionId)
+        ? undefined
+        : this.listSessions(accountId).catch(() => undefined),
+    ])
 
     const receipts: Record<string, DispatchReceipt> = {}
     const outEvents: DurableEvent[] = []
@@ -733,7 +783,7 @@ export class RealProtocolDriver implements MuseDriver {
     } else if (shouldPoll) {
       poll.approvalsAt = Date.now()
       try {
-        remote = await this.listApprovals(accountId, taskId, sessionId, proxyUrl, cookies)
+        remote = await this.listApprovals(accountId, taskId, sessionId)
       } catch (error) {
         // A failed read is not evidence that a pending approval disappeared.
         if (error instanceof BridgeError && error.code === 'AUTH_EXPIRED') throw error
@@ -796,7 +846,6 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async getPendingApprovals(accountId: string): Promise<Approval[]> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
     const active = this.db.one<{ taskId: string; sessionId: string | null }>(
       `SELECT p.taskId, p.sessionId
        FROM protocol_attempts p
@@ -806,20 +855,19 @@ export class RealProtocolDriver implements MuseDriver {
       accountId,
     )
     if (!active?.sessionId) return []
-    return this.listApprovals(accountId, active.taskId, active.sessionId, proxyUrl, cookies)
+    return this.listApprovals(accountId, active.taskId, active.sessionId)
   }
 
   private async listApprovals(
     accountId: string,
     taskId: string,
     sessionId: string,
-    proxyUrl: string,
-    cookies: string,
   ): Promise<Approval[]> {
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const apRes = await this.bridge.call<{ approvals: BridgeApprovalItem[] }>(
       proxyUrl,
       'approvals.list',
-      { accountId, cookies },
+      { accountId, cookies, vmId: row.vmId ?? undefined },
       15_000,
     )
     return apRes.approvals
@@ -835,48 +883,252 @@ export class RealProtocolDriver implements MuseDriver {
       }))
   }
 
-  async listSessions(accountId: string): Promise<{
-    sessions: ProtocolSession[]
-    activeSessionId: string | null
-  }> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
-    const res = await this.bridge.call<{ sessions: ProtocolSession[] }>(
-      proxyUrl,
-      'sessions.list',
-      { accountId, cookies },
-      15_000,
-    )
-    const activeSessionId =
+  private activeSession(accountId: string) {
+    return (
       this.db.one<{ sessionId: string | null }>(
         `SELECT p.sessionId FROM protocol_attempts p JOIN tasks t ON t.id=p.taskId
-         WHERE p.accountId=? AND t.execution IN ('dispatching','delivery_uncertain','running','waiting_approval')
-         ORDER BY p.generation DESC, p.rowid DESC LIMIT 1`,
+       WHERE p.accountId=? AND t.execution IN ('dispatching','delivery_uncertain','running','waiting_approval')
+       ORDER BY p.generation DESC, p.rowid DESC LIMIT 1`,
         accountId,
       )?.sessionId ?? null
-    const sessions = [...(res.sessions ?? [])].sort((a, b) => {
-      if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1
-      return b.updatedAtMs - a.updatedAtMs
+    )
+  }
+
+  private cachedSessions(accountId: string): Sessions | undefined {
+    const row = this.db.one<{ sessionsJson: string; updatedAt: string }>(
+      'SELECT * FROM protocol_sessions_cache WHERE accountId=?',
+      accountId,
+    )
+    if (!row) return
+    return {
+      sessions: JSON.parse(row.sessionsJson),
+      activeSessionId: this.activeSession(accountId),
+      cached: true,
+      stale: stale(row.updatedAt),
+      syncedAt: row.updatedAt,
+    }
+  }
+
+  private current(row: ProtocolAccountRow) {
+    return !!this.db.one(
+      'SELECT 1 FROM protocol_accounts WHERE accountId=? AND nodeId=? AND credentialVersion=?',
+      row.accountId,
+      row.nodeId,
+      row.credentialVersion,
+    )
+  }
+
+  async listSessions(accountId: string, mode: 'live' | 'swr' = 'live'): Promise<Sessions> {
+    const cached = mode === 'swr' && this.cachedSessions(accountId)
+    if (cached) {
+      if (cached.stale) void this.listSessions(accountId).catch(() => {})
+      return cached
+    }
+    const version = this.getOrCreateRow(accountId).credentialVersion
+    return singleFlight(this.sessionReads, JSON.stringify([accountId, version]), async () => {
+      const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+      const res = await this.bridge.call<{ sessions: ProtocolSession[] }>(
+        proxyUrl,
+        'sessions.list',
+        { accountId, cookies, vmId: row.vmId ?? undefined },
+        15_000,
+      )
+      const sessions = [...(res.sessions ?? [])].sort((a, b) => {
+        if (a.isPrimary !== b.isPrimary) return a.isPrimary ? -1 : 1
+        return b.updatedAtMs - a.updatedAtMs
+      })
+      const syncedAt = now()
+      if (this.current(row))
+        this.db.run(
+          'INSERT OR REPLACE INTO protocol_sessions_cache VALUES(?,?,?)',
+          accountId,
+          JSON.stringify(sessions),
+          syncedAt,
+        )
+      return {
+        sessions,
+        activeSessionId: this.activeSession(accountId),
+        cached: false,
+        stale: false,
+        syncedAt,
+      }
     })
-    return { sessions, activeSessionId }
+  }
+
+  private snapshot(accountId: string, sessionId: string) {
+    return this.db.one<Snapshot>(
+      'SELECT eventsJson, maxSeq, updatedAt FROM protocol_chat_cache WHERE accountId=? AND sessionId=?',
+      accountId,
+      sessionId,
+    )
+  }
+
+  private cachedHistory(
+    accountId: string,
+    sessionId: string,
+    limit: number,
+    beforeSeq?: number,
+  ): History | undefined {
+    const row = this.snapshot(accountId, sessionId)
+    if (!row) return
+    const page: Pick<History, 'events' | 'hasMore'> = JSON.parse(row.eventsJson)
+    const eligible = beforeSeq === undefined ? page.events : page.events.filter((e) => e.seq < beforeSeq)
+    if (eligible.length < limit && page.hasMore) return
+    const events = eligible.slice(-limit)
+    return {
+      sessionId,
+      events,
+      maxSeq: beforeSeq === undefined ? row.maxSeq : (events.at(-1)?.seq ?? 0),
+      oldestSeq: events[0]?.seq ?? null,
+      hasMore: page.hasMore || eligible.length > limit,
+      cached: true,
+      stale: stale(row.updatedAt),
+      syncedAt: row.updatedAt,
+    }
+  }
+
+  private saveHistory(accountId: string, history: History, beforeSeq?: number) {
+    const { sessionId, maxSeq } = history
+    const prior = this.snapshot(accountId, sessionId)
+    let { events, hasMore, syncedAt } = history
+    let newest = maxSeq
+    let revised = false
+    // Only join overlapping pages or an explicit continuation. An arbitrary
+    // cursor must never replace the head or bridge a gap in remote history.
+    if (beforeSeq !== undefined) {
+      if (!prior) return
+      const head: Pick<History, 'events' | 'hasMore'> = JSON.parse(prior.eventsJson)
+      if (head.events[0]?.seq !== beforeSeq) return
+      events = [...events.filter((e) => e.seq < beforeSeq), ...head.events]
+      newest = prior.maxSeq
+      syncedAt = prior.updatedAt
+    } else if (prior) {
+      if (maxSeq < prior.maxSeq) return
+      const head: Pick<History, 'events' | 'hasMore'> = JSON.parse(prior.eventsJson)
+      // A streaming assistant message may be finalized at the same sequence.
+      revised =
+        maxSeq === prior.maxSeq && JSON.stringify(head.events.at(-1)) !== JSON.stringify(events.at(-1))
+      const start = head.events.findIndex((e) => e.seq === history.oldestSeq)
+      if (start > 0 && hasMore) {
+        events = [...head.events.slice(0, start), ...events]
+        hasMore = head.hasMore
+      }
+    }
+    const snapshot = JSON.stringify({
+      events: events.slice(-200),
+      hasMore: hasMore || events.length > 200,
+    })
+    this.db.run(
+      'INSERT OR REPLACE INTO protocol_chat_cache VALUES(?,?,?,?,?)',
+      accountId,
+      sessionId,
+      snapshot,
+      newest,
+      syncedAt,
+    )
+    if (revised || newest > (prior?.maxSeq ?? 0)) this.hub?.protocolChat(accountId, sessionId, newest)
   }
 
   async getChatHistory(
     accountId: string,
     sessionId?: string,
     limit = 40,
-  ): Promise<ProtocolChatHistory> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
-    return this.bridge.call<ProtocolChatHistory>(
-      proxyUrl,
-      'chat.history',
-      {
-        accountId,
-        cookies,
-        ...(sessionId ? { sessionId } : {}),
-        limit: Math.max(1, Math.min(100, limit)),
-      },
-      20_000,
-    )
+    beforeSeq?: number,
+    mode: 'live' | 'swr' = 'live',
+  ): Promise<History> {
+    limit = pageSize(limit)
+    const primary = !sessionId
+      ? this.cachedSessions(accountId)?.sessions.find((s) => s.isPrimary)?.sessionId
+      : undefined
+    const id = sessionId || primary || ''
+    const cached = mode === 'swr' && this.cachedHistory(accountId, id, limit, beforeSeq)
+    if (cached) {
+      if (cached.stale) void this.getChatHistory(accountId, id, limit, beforeSeq).catch(() => {})
+      return cached
+    }
+    const version = this.getOrCreateRow(accountId).credentialVersion
+    const key = JSON.stringify([accountId, version, id, limit, beforeSeq])
+    return singleFlight(this.historyReads, key, async () => {
+      const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+      const res = await this.bridge.call<ProtocolChatHistory>(
+        proxyUrl,
+        'chat.history',
+        {
+          accountId,
+          cookies,
+          vmId: row.vmId ?? undefined,
+          ...(id ? { sessionId: id } : {}),
+          limit,
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+        },
+        20_000,
+      )
+      const events = [...(res.events ?? [])].sort((a, b) => a.seq - b.seq)
+      const oldestSeq = events[0]?.seq ?? null
+      const history = {
+        sessionId: res.sessionId || id,
+        events,
+        maxSeq: res.maxSeq ?? events.at(-1)?.seq ?? 0,
+        hasMore: res.hasMore ?? (events.length >= limit && (oldestSeq ?? 0) > 1),
+        oldestSeq,
+        cached: false,
+        stale: false,
+        syncedAt: now(),
+      }
+      if (this.current(row)) this.saveHistory(accountId, history, beforeSeq)
+      return history
+    })
+  }
+
+  async getChatBootstrap(
+    accountId: string,
+    sessionId?: string,
+    limit = 20,
+  ): Promise<ProtocolChatBootstrap> {
+    limit = pageSize(limit)
+    const local = this.cachedSessions(accountId)
+    const target =
+      sessionId ||
+      (local ? local.activeSessionId : this.activeSession(accountId)) ||
+      local?.sessions[0]?.sessionId
+    const cached = local && this.cachedHistory(accountId, target || '', limit)
+    if (local && cached) {
+      if (local.stale || cached.stale) {
+        void this.listSessions(accountId)
+          .then((next) => {
+            if (
+              JSON.stringify(next.sessions) !== JSON.stringify(local.sessions) ||
+              next.activeSessionId !== local.activeSessionId
+            ) {
+              const latest = this.snapshot(accountId, cached.sessionId)
+              if (latest) this.hub?.protocolChat(accountId, cached.sessionId, latest.maxSeq)
+            }
+          })
+          .catch(() => {})
+        void this.getChatHistory(accountId, target, limit).catch(() => {})
+      }
+      return { ...local, ...cached, stale: local.stale || cached.stale }
+    }
+    const row = this.getOrCreateRow(accountId)
+    const [sessions, first] = await Promise.all([
+      this.listSessions(accountId),
+      this.getChatHistory(accountId, target, limit),
+    ])
+    const selected = sessionId || sessions.activeSessionId || sessions.sessions[0]?.sessionId
+    // A default chat.history response can omit session_id. Bind it to the
+    // concurrently discovered primary without paying another round trip.
+    const primary = sessions.sessions.find((s) => s.isPrimary)
+    if (!target && !first.sessionId && primary && this.current(row)) {
+      const bound = { ...first, sessionId: primary.sessionId }
+      this.saveHistory(accountId, bound)
+      this.db.run("DELETE FROM protocol_chat_cache WHERE accountId=? AND sessionId=''", accountId)
+      if (selected === primary.sessionId) return { ...sessions, ...bound }
+    }
+    const history =
+      selected && selected !== first.sessionId
+        ? await this.getChatHistory(accountId, selected, limit)
+        : first
+    return { ...sessions, ...history }
   }
 
   sendDirectChat(accountId: string, text: string, sessionId?: string) {
@@ -895,6 +1147,7 @@ export class RealProtocolDriver implements MuseDriver {
       {
         accountId,
         cookies,
+        vmId: row.vmId ?? undefined,
         text,
         nodeId: row.nodeId,
         ...upload.params,
@@ -906,11 +1159,11 @@ export class RealProtocolDriver implements MuseDriver {
   }
 
   async cancelChat(accountId: string, sessionId?: string): Promise<{ ok: boolean }> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     await this.bridge.call(
       proxyUrl,
       'chat.cancel',
-      { accountId, cookies, ...(sessionId ? { sessionId } : {}) },
+      { accountId, cookies, vmId: row.vmId ?? undefined, ...(sessionId ? { sessionId } : {}) },
       15_000,
     )
     return { ok: true }
@@ -939,34 +1192,53 @@ export class RealProtocolDriver implements MuseDriver {
     accountId: string,
     refPath: string,
     mimeHint?: string,
-  ): Promise<{ buffer: Buffer; mime: string; size: number }> {
+  ): Promise<{ buffer: Buffer; mime: string; size: number; cached: boolean }> {
     const clean = refPath.trim()
     if (!clean || clean.includes('..') || clean.length > 1024) {
       throw new Error('非法的媒体文件路径')
     }
     const cacheKey = `media:${accountId}:${clean}`
+    const key = sha256(`${accountId}:${clean}`)
     const cached = this.getCachedMedia(cacheKey)
-    if (cached) return { ...cached, size: cached.buffer.byteLength }
-
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
+    if (cached) {
+      void this.disk.hit(key).catch(() => {})
+      return { ...cached, size: cached.buffer.byteLength, cached: true }
+    }
+    const identity = this.getOrCreateRow(accountId)
+    const disk = await this.disk.get(key, accountId).catch(() => undefined)
+    if (!this.current(identity)) throw new BridgeError('AUTH_EXPIRED', '账号凭据已变更')
+    if (disk) {
+      this.putCachedMedia(cacheKey, disk.buffer, disk.mime)
+      return { ...disk, size: disk.buffer.length, cached: true }
+    }
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const res = await this.bridge.call<{ mime: string; size: number; base64: string }>(
       proxyUrl,
       'media.fetch',
-      { accountId, cookies, path: clean, ...(mimeHint ? { mime: mimeHint } : {}) },
+      {
+        accountId,
+        cookies,
+        vmId: row.vmId ?? undefined,
+        path: clean,
+        ...(mimeHint ? { mime: mimeHint } : {}),
+      },
       45_000,
     )
     const buffer = Buffer.from(res.base64, 'base64')
     const mime = res.mime || 'application/octet-stream'
-    this.putCachedMedia(cacheKey, buffer, mime)
-    return { buffer, mime, size: buffer.byteLength }
+    if (this.current(row)) {
+      this.putCachedMedia(cacheKey, buffer, mime)
+      await this.disk.put(key, accountId, buffer, mime).catch(() => {})
+    }
+    return { buffer, mime, size: buffer.byteLength, cached: false }
   }
 
   async listBrowserTasks(accountId: string): Promise<ProtocolBrowserTask[]> {
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const res = await this.bridge.call<{ tasks: ProtocolBrowserTask[] }>(
       proxyUrl,
       'computer.context',
-      { accountId, cookies },
+      { accountId, cookies, vmId: row.vmId ?? undefined },
       15_000,
     )
     return res.tasks ?? []
@@ -984,30 +1256,47 @@ export class RealProtocolDriver implements MuseDriver {
     const cached = this.getCachedMedia(cacheKey)
     if (cached) return cached
 
-    const { cookies, proxyUrl } = await this.getCredentials(accountId)
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
     const res = await this.bridge.call<{ mime: string; base64: string }>(
       proxyUrl,
       'computer.preview',
-      { accountId, cookies, taskId, sha256: sha256Hex },
+      { accountId, cookies, vmId: row.vmId ?? undefined, taskId, sha256: sha256Hex },
       20_000,
     )
     const buffer = Buffer.from(res.base64, 'base64')
     const mime = res.mime || 'image/webp'
-    this.putCachedMedia(cacheKey, buffer, mime)
+    if (this.current(row)) this.putCachedMedia(cacheKey, buffer, mime)
     return { buffer, mime }
+  }
+
+  private async clearCaches(accountId: string) {
+    this.db.run('DELETE FROM protocol_sessions_cache WHERE accountId=?', accountId)
+    this.db.run('DELETE FROM protocol_chat_cache WHERE accountId=?', accountId)
+    for (const key of this.mediaCache.keys()) {
+      if (key.startsWith(`media:${accountId}:`) || key.startsWith(`preview:${accountId}:`))
+        this.mediaCache.delete(key)
+    }
+    await this.disk.clear(accountId).catch(() => {})
   }
 
   async cleanupAccount(accountId: string): Promise<void> {
     this.polls.delete(accountId)
-    await this.browser.removeProfile(accountId)
-    await this.bridge.closeAccount(accountId)
+    await this.browser.removeProfile(accountId).catch(() => {})
+    await this.bridge.closeAccount(accountId).catch(() => {})
     await this.vault.delete(museCookieVaultKey(accountId)).catch(() => {})
     await this.vault.delete(accountProxyVaultKey(accountId)).catch(() => {})
     await this.vault.delete('pilot-' + accountId).catch(() => {})
+    // Fence outstanding RPCs before clearing their data.
+    this.db.run(
+      'UPDATE protocol_accounts SET credentialVersion=credentialVersion+1 WHERE accountId=?',
+      accountId,
+    )
+    await this.clearCaches(accountId)
   }
 
   async close(): Promise<void> {
     await this.browser.closeAll()
     await this.bridge.closeAll()
+    await this.disk.idle()
   }
 }

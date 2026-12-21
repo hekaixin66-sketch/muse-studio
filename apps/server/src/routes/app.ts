@@ -1,4 +1,4 @@
-import Fastify from 'fastify'
+import Fastify, { type FastifyReply } from 'fastify'
 import staticPlugin from '@fastify/static'
 import { createReadStream, existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
@@ -47,6 +47,22 @@ import { BridgeError } from '../drivers/muse/bridge.js'
 import { HttpError } from '../drivers/adapters.js'
 import { parseClashSubscription } from '../drivers/muse/proxy.js'
 import { VaultError } from '../vault/index.js'
+
+const chatQuery = z.object({
+  sessionId: z.string().trim().optional(),
+  limit: z.coerce.number().int().optional().catch(undefined),
+  beforeSeq: z.coerce.number().int().positive().safe().optional(),
+  mode: z.enum(['live', 'swr']).default('live'),
+})
+
+async function timed<T extends { cached?: boolean }>(reply: FastifyReply, run: () => Promise<T>) {
+  const start = performance.now()
+  const result = await run()
+  const ms = (performance.now() - start).toFixed(1)
+  const metric = result.cached ? 'cache;desc="hit"' : `rpc;dur=${ms}`
+  reply.header('Server-Timing', `${metric}, total;dur=${reply.elapsedTime.toFixed(1)}`)
+  return result
+}
 
 const uploadBodyLimit = 52 * 1024 * 1024
 function decodeHeader(value: string | string[] | undefined) {
@@ -331,16 +347,27 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
   app.post('/api/accounts/:id/protocol/refresh', (req) =>
     fleet.refreshProtocolAuth(key.parse(req.params).id),
   )
-  app.get('/api/accounts/:id/protocol/sessions', (req) =>
-    fleet.protocolSessions(key.parse(req.params).id),
+  app.get('/api/accounts/:id/protocol/sessions', (req, reply) =>
+    timed(reply, () =>
+      fleet.protocolSessions(key.parse(req.params).id, chatQuery.parse(req.query).mode),
+    ),
   )
-  app.get('/api/accounts/:id/protocol/chat', (req) => {
-    const q = req.query as { sessionId?: string; limit?: string }
-    const limit = Number(q?.limit ?? 40)
-    return fleet.protocolChatHistory(
-      key.parse(req.params).id,
-      q?.sessionId?.trim() || undefined,
-      Number.isFinite(limit) ? limit : 40,
+  app.get('/api/accounts/:id/protocol/chat/bootstrap', (req, reply) => {
+    const { sessionId, limit } = chatQuery.parse(req.query)
+    return timed(reply, () =>
+      fleet.protocolChatBootstrap(key.parse(req.params).id, sessionId || undefined, limit),
+    )
+  })
+  app.get('/api/accounts/:id/protocol/chat', (req, reply) => {
+    const { sessionId, limit, beforeSeq, mode } = chatQuery.parse(req.query)
+    return timed(reply, () =>
+      fleet.protocolChatHistory(
+        key.parse(req.params).id,
+        sessionId || undefined,
+        limit,
+        beforeSeq,
+        mode,
+      ),
     )
   })
   for (const path of ['/api/accounts/:id/protocol/chat', '/api/accounts/:id/protocol/chat/send']) {
@@ -354,7 +381,8 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     const id = key.parse(req.params).id
     const q = req.query as { path?: string; mime?: string; download?: string }
     const refPath = String(q?.path ?? '').trim()
-    const { buffer, mime } = await fleet.protocolMedia(id, refPath, q?.mime)
+    const { buffer, mime } = await timed(reply, () => fleet.protocolMedia(id, refPath, q?.mime))
+    reply.header('Cache-Control', 'private, max-age=3600')
     const total = buffer.byteLength
     reply.header('X-Content-Type-Options', 'nosniff')
     reply.header('Content-Security-Policy', 'sandbox')

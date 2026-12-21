@@ -811,12 +811,26 @@ export const ProtocolChatMessage = z.object({
 })
 export type ProtocolChatMessage = z.infer<typeof ProtocolChatMessage>
 
+export const ProtocolChatEvent = ProtocolChatMessage
+export type ProtocolChatEvent = ProtocolChatMessage
+
 export const ProtocolChatHistory = z.object({
   sessionId: z.string(),
   events: z.array(ProtocolChatMessage),
   maxSeq: z.number().int(),
+  cached: z.boolean().optional(),
+  stale: z.boolean().optional(),
+  syncedAt: z.string().nullable().optional(),
+  hasMore: z.boolean().optional(),
+  oldestSeq: z.number().int().nullable().optional(),
 })
 export type ProtocolChatHistory = z.infer<typeof ProtocolChatHistory>
+
+export const ProtocolChatBootstrap = ProtocolChatHistory.required().extend({
+  sessions: z.array(ProtocolSession),
+  activeSessionId: z.string().nullable(),
+})
+export type ProtocolChatBootstrap = z.infer<typeof ProtocolChatBootstrap>
 
 export const ProtocolBrowserTask = z.object({
   browserTaskId: z.string(),
@@ -921,6 +935,13 @@ export const DispatchSubmitResponse = z.object({
 })
 export type DispatchSubmitResponse = z.infer<typeof DispatchSubmitResponse>
 export const SSEEvent = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal('protocol_chat'),
+    accountId: z.string(),
+    sessionId: z.string(),
+    maxSeq: z.number().int(),
+    updatedAt: stamp,
+  }),
   z.object({ type: z.literal('snapshot'), accounts: z.array(Account) }),
   z.object({ type: z.literal('stream'), accountId: id, taskId: id, text: z.string() }),
   z.object({ type: z.literal('heartbeat'), at: stamp }),

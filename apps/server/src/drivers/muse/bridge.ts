@@ -23,11 +23,13 @@ export function isTransientBridgeError(error: unknown): boolean {
   )
 }
 
+export type BridgeParams = Record<string, unknown> & { vmId?: string }
+
 export interface BridgeTransport {
   call<T = Record<string, unknown>>(
     proxyUrl: string,
     method: string,
-    params: Record<string, unknown>,
+    params: BridgeParams,
     timeoutMs?: number,
   ): Promise<T>
   closeAccount(accountId: string): Promise<void>
@@ -267,7 +269,7 @@ class BucketWorker {
     })
   }
 
-  call<T>(method: string, params: Record<string, unknown>, timeoutMs = 30000): Promise<T> {
+  call<T>(method: string, params: BridgeParams, timeoutMs = 30000): Promise<T> {
     this.lastUsedAt = Date.now()
     this.ensureStarted()
     const proc = this.proc!
@@ -383,12 +385,12 @@ export class BridgePool implements BridgeTransport {
   call<T = Record<string, unknown>>(
     proxyUrl: string,
     method: string,
-    params: Record<string, unknown>,
+    params: BridgeParams,
     timeoutMs = 30000,
   ): Promise<T> {
     const worker = this.getWorker(proxyUrl)
     const id = params.accountId
-    if (typeof id === 'string' && method !== 'account.verify' && params.usePool !== false) {
+    if (typeof id === 'string' && params.usePool !== false) {
       const keys = this.accountBuckets.get(id) ?? new Set<string>()
       keys.add(worker.proxyUrl)
       this.accountBuckets.set(id, keys)

@@ -4,6 +4,20 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.6.0] - 2026-12-21
+
+### Added & Optimized
+- **Phase F — Full-Stack Protocol Chat Loading Performance Overhaul**:
+  - **Python Sidecar Noise Stream Multiplexing & Handshake Acceleration (`apps/server/python/muse_bridge.py`, `apps/server/python/test_phase_f.py`)**:
+    - Replaced coarse per-account gateway blocking lock with a dedicated per-Gateway **Noise `stream_id` demux reader thread**, enabling concurrent `sessions.list`, `chat.history`, `approvals.list`, and `media.fetch` over one Noise WebSocket while keeping `chat.send` strictly single-shot.
+    - Reused a persistent HTTP/2 `curl_cffi.requests.Session` (`discard_cookies=True` to guarantee zero cross-account cookie leakage), added 600s in-memory `access_token` caching (auto-invalidated on 401), and forwarded persisted SQLite `vmId` to skip redundant `GET /api/session` & `POST /api/auth/check` RTTs.
+    - Upgraded connection pooling from fixed 240s expiry to **sliding idle TTL** (`900s` idle / `2700s` max age) and added background startup pre-importing of `muse_cli.gateway`.
+  - **SQLite Snapshots, SWR Bootstrap, Single-Flight & 200 MiB Media Disk LRU (`apps/server/src/drivers/muse/protocol.ts`, `media-cache.ts`, `events.ts`, `routes/app.ts`)**:
+    - Added `GET /api/accounts/:id/protocol/chat/bootstrap` returning local SQLite snapshots (`protocol_chat_cache`, `protocol_sessions_cache`) in **< 5 ms** while silently refreshing in the background and broadcasting coalesced `protocol_chat` SSE notifications (`Hub.protocolChat`).
+    - Added Single-Flight deduplication across concurrent bootstrap/history/sessions calls, automatic cache backfill from `reconcile()`, `beforeSeq` upward pagination, atomic crash-safe 200 MiB disk LRU cache (`data/media-cache/`), and `Server-Timing` response headers.
+  - **Frontend Instant UX (`apps/web/src/api.ts`, `now.tsx`, `main.tsx`, `overview.tsx`, `style.css`)**:
+    - Switched `ProtocolLiveChat` to single-request `bootstrap` SWR with `placeholderData`, compact `Server-Timing` sync pill, `beforeSeq` upward pagination with scroll-anchor preservation, **Optimistic Send** (instant user bubble with rollback & deduplication), visibility-aware adaptive polling (`2.5s` active / `10s` idle / paused when hidden), card hover/focus prefetching, and lazy media loading (`decoding="async"`, `preload="none"`).
+
 ## [0.5.0] - 2026-12-21
 
 ### Added

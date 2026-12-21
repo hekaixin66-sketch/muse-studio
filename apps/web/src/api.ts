@@ -2,13 +2,15 @@ import type {
   ConnectorAccountInfo,
   ConnectorBatchTokensRequest,
   ConnectorBatchTokensResponse,
+  ProtocolChatBootstrap,
+  ProtocolChatEvent,
   ProtocolChatHistory,
-  ProtocolChatMessage,
   ProtocolSession,
 } from '@muse/shared'
 import { api, client } from './common'
 
 export { api }
+export type { ProtocolChatBootstrap, ProtocolChatEvent }
 
 /** Connector management helpers (same-origin local control-plane endpoints). */
 
@@ -37,36 +39,10 @@ export function batchConnectorTokens(input: ConnectorBatchTokensRequest = {}) {
 
 /* ---------------------------------------------------------------------------- *
  * Protocol live chat — Phase F fast bootstrap / SWR helpers.
- *
- * Local contract types live here (instead of `@muse/shared`) so the web app can
- * build and ship independently while the server-side bootstrap endpoint lands.
  * ---------------------------------------------------------------------------- */
 
-/** Alias matching the shared protocol chat message shape. */
-export type ProtocolChatEvent = ProtocolChatMessage
-
-/** Merged first-screen payload returned by `GET /protocol/chat/bootstrap`. */
-export interface ProtocolChatBootstrap {
-  sessions: ProtocolSession[]
-  activeSessionId: string | null
-  sessionId: string
-  events: ProtocolChatEvent[]
-  maxSeq: number
-  hasMore: boolean
-  oldestSeq: number | null
-  cached: boolean
-  stale: boolean
-  syncedAt: string | null
-}
-
 /** Enhanced history page returned by `GET /protocol/chat` (supports `beforeSeq` / `mode`). */
-export interface ProtocolChatHistoryPage extends ProtocolChatHistory {
-  cached?: boolean
-  stale?: boolean
-  syncedAt?: string | null
-  hasMore?: boolean
-  oldestSeq?: number | null
-}
+export type ProtocolChatHistoryPage = ProtocolChatHistory
 
 export type ProtocolChatHistoryResult = ProtocolChatHistoryPage
 

@@ -34,15 +34,6 @@ import { AssistantDock, CommandPalette, NewAccount, NewBatch, Preferences } from
 import { PromptSkillHub } from './promptHub'
 import './style.css'
 
-/** Protocol chat background-refresh push (Phase F server contract, narrowed locally). */
-type ProtocolChatSseEvent = {
-  type: 'protocol_chat'
-  accountId: string
-  sessionId?: string
-  maxSeq?: number
-  updatedAt?: string
-}
-
 const pages = [
   { label: '运行总览', icon: 'lucide:gauge' },
   { label: '舰队墙', icon: 'lucide:layout-grid' },
@@ -106,7 +97,7 @@ function App() {
     }
     source.onerror = () => setLive(false)
     source.onmessage = ({ data }) => {
-      const event = JSON.parse(data) as SSEEvent | ProtocolChatSseEvent
+      const event = JSON.parse(data) as SSEEvent
       setLastSyncedAt(Date.now())
       if (event.type === 'protocol_chat') {
         // Server-side background refresh / reconcile produced newer chat data:

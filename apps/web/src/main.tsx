@@ -34,6 +34,15 @@ import { AssistantDock, CommandPalette, NewAccount, NewBatch, Preferences } from
 import { PromptSkillHub } from './promptHub'
 import './style.css'
 
+/** Protocol chat background-refresh push (Phase F server contract, narrowed locally). */
+type ProtocolChatSseEvent = {
+  type: 'protocol_chat'
+  accountId: string
+  sessionId?: string
+  maxSeq?: number
+  updatedAt?: string
+}
+
 const pages = [
   { label: '运行总览', icon: 'lucide:gauge' },
   { label: '舰队墙', icon: 'lucide:layout-grid' },
@@ -97,8 +106,30 @@ function App() {
     }
     source.onerror = () => setLive(false)
     source.onmessage = ({ data }) => {
-      const event = JSON.parse(data) as SSEEvent
+      const event = JSON.parse(data) as SSEEvent | ProtocolChatSseEvent
       setLastSyncedAt(Date.now())
+      if (event.type === 'protocol_chat') {
+        // Server-side background refresh / reconcile produced newer chat data:
+        // invalidate both the Phase F bootstrap cache and legacy chat keys so
+        // any open drawer picks it up immediately (no waiting for next poll).
+        const accountId = event.accountId
+        if (accountId) {
+          void client.invalidateQueries({
+            predicate: (q) => {
+              if (q.queryKey[0] === 'protocol/chat-bootstrap' && q.queryKey[1] === accountId) {
+                return true
+              }
+              const key = String(q.queryKey[0] ?? '')
+              return (
+                key === `accounts/${accountId}/protocol/chat` ||
+                key.startsWith(`accounts/${accountId}/protocol/chat?`) ||
+                key === `accounts/${accountId}/protocol/sessions`
+              )
+            },
+          })
+        }
+        return
+      }
       if (event.type === 'snapshot') client.setQueryData(['accounts'], event.accounts)
       if (event.type === 'stream') setStreams((s) => ({ ...s, [event.accountId]: event }))
       if (event.type === 'refresh')

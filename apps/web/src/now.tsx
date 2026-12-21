@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import type {
   Account,
@@ -10,15 +10,26 @@ import type {
   DurableEvent,
   ProtocolAccountInfo,
   ProtocolBrowserTask,
-  ProtocolChatHistory,
   ProtocolMediaFile,
   ProtocolSendChat,
-  ProtocolSession,
   PromptTemplate,
   ProxyTestResult,
 } from '@muse/shared'
 import { MarkdownView, SandboxedHtmlPreview } from './markdown'
-import { cancelConnectorTask, connectorInfo, revokeConnectorToken } from './api'
+import {
+  cancelConnectorTask,
+  connectorInfo,
+  prefetchProtocolChat,
+  protocolChatBootstrap,
+  protocolChatBootstrapKey,
+  protocolChatHistoryPage,
+  revokeConnectorToken,
+} from './api'
+import type {
+  ProtocolChatBootstrapResult,
+  ProtocolChatEvent,
+  ProtocolTimingMeta,
+} from './api'
 import {
   api,
   AttachmentStrip,
@@ -76,6 +87,63 @@ function driverFull(driver: DriverKind): string {
 /** Aligns with backend dispatch eligibility: online + idle | completed | failed. */
 function canDispatch(a: Account): boolean {
   return a.connection === 'online' && ['idle', 'completed', 'failed'].includes(a.execution)
+}
+
+const CHAT_PAGE_SIZE = 20
+const CHAT_ACTIVE_POLL_MS = 2_500
+const CHAT_IDLE_POLL_MS = 10_000
+const CHAT_RECENT_SEND_WINDOW_MS = 20_000
+const CHAT_ACTIVE_EXECUTIONS: Account['execution'][] = [
+  'dispatching',
+  'delivery_uncertain',
+  'running',
+  'waiting_approval',
+]
+
+const EMPTY_CHAT_EVENTS: ProtocolChatEvent[] = []
+
+function chatEventKey(event: ProtocolChatEvent): string {
+  return `${event.seq}:${event.eventName}:${event.messageId ?? ''}`
+}
+
+/** Merges older pages / bridged tail events with the latest bootstrap window, deduped by event identity. */
+function mergeChatEvents(
+  older: ProtocolChatEvent[],
+  current: ProtocolChatEvent[],
+): ProtocolChatEvent[] {
+  if (!older.length) return current
+  const byKey = new Map<string, ProtocolChatEvent>()
+  for (const event of older) byKey.set(chatEventKey(event), event)
+  for (const event of current) byKey.set(chatEventKey(event), event)
+  return [...byKey.values()].sort((a, b) => a.seq - b.seq)
+}
+
+function oldestEventSeq(events: ProtocolChatEvent[]): number | null {
+  let oldest: number | null = null
+  for (const event of events) {
+    if (oldest === null || event.seq < oldest) oldest = event.seq
+  }
+  return oldest
+}
+
+function isUserChatEvent(event: ProtocolChatEvent): boolean {
+  return event.eventName === 'message.user' || event.role === 'user'
+}
+
+function isVisibleChatEvent(e: ProtocolChatEvent): boolean {
+  return (
+    !e.isProactivePush &&
+    (e.text.trim().length > 0 || e.files.length > 0 || Boolean(e.html) || Boolean(e.card)) &&
+    (e.eventName === 'message.user' ||
+      e.eventName === 'message.assistant' ||
+      e.eventName === 'delta.presentation' ||
+      e.role === 'user' ||
+      e.role === 'assistant')
+  )
+}
+
+function warmProtocolChat(a: Account): void {
+  if (a.driver === 'protocol' && a.connection === 'online') prefetchProtocolChat(a.accountId)
 }
 
 /**
@@ -350,7 +418,11 @@ export function Wall({
             </thead>
             <tbody>
               {shown.map((a) => (
-                <tr key={a.accountId} onClick={() => openAccount(a.accountId)}>
+                <tr
+                  key={a.accountId}
+                  onClick={() => openAccount(a.accountId)}
+                  onMouseEnter={() => warmProtocolChat(a)}
+                >
                   {selectMode && (
                     <td onClick={(e) => e.stopPropagation()}>
                       <input
@@ -408,6 +480,8 @@ export function Wall({
                 style={{ ['--mood-color' as string]: moodMeta[mood].color }}
                 role="button"
                 tabIndex={0}
+                onMouseEnter={() => warmProtocolChat(a)}
+                onFocus={() => warmProtocolChat(a)}
                 onClick={() => (selectMode ? togglePick(a.accountId) : openAccount(a.accountId))}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' || e.key === ' ') {
@@ -520,6 +594,7 @@ function ProtocolMediaCard({
             src={src}
             alt={file.name}
             loading="lazy"
+            decoding="async"
             className="block max-w-full max-h-64 object-contain"
           />
         </button>
@@ -532,7 +607,12 @@ function ProtocolMediaCard({
         {lightbox && (
           <Overlay title={file.name} close={() => setLightbox(false)} wide>
             <div className="flex flex-col items-center gap-3">
-              <img src={src} alt={file.name} className="max-w-full max-h-[75vh] object-contain rounded" />
+              <img
+                src={src}
+                alt={file.name}
+                decoding="async"
+                className="max-w-full max-h-[75vh] object-contain rounded"
+              />
               <a href={dl} className="tiny-btn primary-mini">
                 <UiIcon icon="lucide:download" size={12} />
                 下载原图
@@ -550,7 +630,7 @@ function ProtocolMediaCard({
         <video
           controls
           playsInline
-          preload="metadata"
+          preload="none"
           src={src}
           className="block w-full max-h-72 rounded-lg border border-[var(--hairline)] bg-black"
         />
@@ -567,7 +647,7 @@ function ProtocolMediaCard({
   if (file.kind === 'audio') {
     return (
       <div className="mt-1.5 space-y-1">
-        <audio controls src={src} className="w-full" />
+        <audio controls preload="none" src={src} className="w-full" />
         <div className="flex items-center gap-2 text-[10px] text-[var(--ink-muted)]">
           <span className="truncate">{file.name}</span>
           <a href={dl} className="underline shrink-0">
@@ -752,6 +832,21 @@ function ProtocolVmBrowser({
   )
 }
 
+interface OptimisticChatMessage {
+  id: string
+  sessionKey: string
+  text: string
+  attachmentNames: string[]
+  baselineSeq: number
+}
+
+interface OlderChatState {
+  key: string
+  events: ProtocolChatEvent[]
+  hasMore: boolean | null
+  oldestSeq: number | null
+}
+
 function ProtocolLiveChat({
   account,
   onGoInfo,
@@ -761,10 +856,9 @@ function ProtocolLiveChat({
   onGoInfo: () => void
   onOpenBrowser: () => void
 }) {
-  const { openTask, notify } = useFleet()
+  const { openTask, notify, now } = useFleet()
   const [sessionId, setSessionId] = useState('')
   const [draft, setDraft] = useState('')
-  const [initializedSession, setInitializedSession] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const [injectOpen, setInjectOpen] = useState(false)
   const [injectSelected, setInjectSelected] = useState<PromptTemplate | null>(null)
@@ -774,6 +868,32 @@ function ProtocolLiveChat({
   const fileInputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
 
+  const sessionKey = `${account.accountId}::${sessionId}`
+  const sessionKeyRef = useRef(sessionKey)
+  sessionKeyRef.current = sessionKey
+
+  const [tabVisible, setTabVisible] = useState(
+    () => (typeof document === 'undefined' ? true : !document.hidden),
+  )
+  const [lastSentAt, setLastSentAt] = useState(0)
+  const [optimistic, setOptimistic] = useState<OptimisticChatMessage[]>([])
+  const optimisticSeqRef = useRef(0)
+  const [older, setOlder] = useState<OlderChatState>(() => ({
+    key: sessionKey,
+    events: [],
+    hasMore: null,
+    oldestSeq: null,
+  }))
+  const [olderLoading, setOlderLoading] = useState(false)
+  const [olderError, setOlderError] = useState('')
+  const [olderRev, setOlderRev] = useState(0)
+  const pendingScrollRef = useRef<{ key: string; height: number; top: number } | null>(null)
+  const prevBaseRef = useRef<{
+    key: string
+    sid: string
+    events: ProtocolChatEvent[]
+  } | null>(null)
+
   const { data: promptTemplates = [] } = useQuery<PromptTemplate[]>({
     queryKey: ['prompts'],
     queryFn: () => api<PromptTemplate[]>('prompts'),
@@ -781,12 +901,75 @@ function ProtocolLiveChat({
     staleTime: 15_000,
   })
 
+  const online = account.connection === 'online'
+  // Hot while the Muse is actively executing, or for 20s after a manual send.
+  const hot =
+    CHAT_ACTIVE_EXECUTIONS.includes(account.execution) ||
+    (lastSentAt > 0 && now - lastSentAt < CHAT_RECENT_SEND_WINDOW_MS)
+  // Pause polling while the tab is hidden; idle chats back off to 10s.
+  const pollingMs = online && tabVisible ? (hot ? CHAT_ACTIVE_POLL_MS : CHAT_IDLE_POLL_MS) : false
+
+  const {
+    data: chatData,
+    isLoading,
+    isFetching,
+    isPlaceholderData,
+    error: chatError,
+    refetch: refetchChat,
+  } = useQuery<ProtocolChatBootstrapResult>({
+    queryKey: protocolChatBootstrapKey(account.accountId, sessionId),
+    queryFn: () =>
+      protocolChatBootstrap(account.accountId, {
+        sessionId: sessionId || undefined,
+        limit: CHAT_PAGE_SIZE,
+      }),
+    enabled: online,
+    staleTime: 8_000,
+    placeholderData: (prev) => prev,
+    refetchInterval: pollingMs,
+  })
+
+  const baseEvents = chatData?.events ?? EMPTY_CHAT_EVENTS
+  const sessions = chatData?.sessions ?? []
+  const resolvedSessionId = chatData?.sessionId ?? ''
+  const activeTaskSessionId = chatData?.activeSessionId ?? null
+  const activeSid = sessionId || resolvedSessionId || ''
+  const primarySessionId = sessions.find((s) => s.isPrimary)?.sessionId ?? null
+  const secondarySessions = sessions.filter((s) => !s.isPrimary)
+  // Smoothly reflect the backend-resolved session without changing the query key
+  // (avoids the old double-fetch: default chat -> activeSessionId refetch).
+  const selectValue = sessionId
+    ? sessionId
+    : resolvedSessionId && resolvedSessionId !== primarySessionId
+      ? resolvedSessionId
+      : ''
+  const extraSelectedSession =
+    selectValue && !sessions.some((s) => s.sessionId === selectValue) ? selectValue : ''
+
+  const olderState = older.key === sessionKey ? older : null
+  const olderEvents = olderState ? olderState.events : EMPTY_CHAT_EVENTS
+  const mergedEvents = useMemo(
+    () => mergeChatEvents(olderEvents, baseEvents),
+    [olderEvents, baseEvents],
+  )
+  const visibleMessages = useMemo(() => mergedEvents.filter(isVisibleChatEvent), [mergedEvents])
+  const maxSeq = chatData?.maxSeq ?? 0
+
+  const serverOldestSeq =
+    typeof chatData?.oldestSeq === 'number' ? chatData.oldestSeq : oldestEventSeq(baseEvents)
+  const oldestCursor = olderState?.oldestSeq ?? oldestEventSeq(mergedEvents) ?? serverOldestSeq
+  const serverHasMore =
+    typeof chatData?.hasMore === 'boolean' ? chatData.hasMore : baseEvents.length >= CHAT_PAGE_SIZE
+  const hasMoreOlder = olderState && olderState.hasMore !== null ? olderState.hasMore : serverHasMore
+  const canLoadOlder =
+    online && !isPlaceholderData && hasMoreOlder && oldestCursor !== null
+
   const injectPrompt = useMutation({
     mutationFn: (vars: { templateId: string; variables?: Record<string, string> }) =>
       api<{ ok: boolean; templateName?: string }>('accounts/' + account.accountId + '/protocol/inject', {
         templateId: vars.templateId,
         ...(vars.variables ? { variables: vars.variables } : {}),
-        ...(sessionId ? { sessionId } : {}),
+        ...(activeSid ? { sessionId: activeSid } : {}),
       }),
     onSuccess: (res) => {
       notify(`已向 ${account.name} 一键注入：${res.templateName ?? '提示词'}`)
@@ -794,62 +977,17 @@ function ProtocolLiveChat({
       setInjectSelected(null)
       setInjectVars({})
       void refetchChat()
-      void refetchSessions()
     },
-  })
-
-  const online = account.connection === 'online'
-
-  const { data: sessionData, refetch: refetchSessions } = useQuery<{
-    sessions: ProtocolSession[]
-    activeSessionId: string | null
-  }>({
-    queryKey: ['accounts/' + account.accountId + '/protocol/sessions'],
-    queryFn: () => api('accounts/' + account.accountId + '/protocol/sessions'),
-    enabled: online,
-    staleTime: 10_000,
-  })
-
-  useEffect(() => {
-    if (!initializedSession && sessionData) {
-      if (sessionData.activeSessionId) {
-        setSessionId(sessionData.activeSessionId)
-      }
-      setInitializedSession(true)
-    }
-  }, [sessionData, initializedSession])
-
-  const chatPath =
-    `accounts/${account.accountId}/protocol/chat?limit=40` +
-    (sessionId ? `&sessionId=${encodeURIComponent(sessionId)}` : '')
-
-  const {
-    data: chatData,
-    isLoading,
-    isFetching,
-    error: chatError,
-    refetch: refetchChat,
-  } = useQuery<ProtocolChatHistory>({
-    queryKey: [chatPath],
-    queryFn: () => api<ProtocolChatHistory>(chatPath),
-    enabled: online,
-    refetchInterval: online ? 2500 : false,
   })
 
   const sendMsg = useMutation({
     mutationFn: (payload: ProtocolSendChat) => protocolSendChat(account.accountId, payload),
-    onSuccess: () => {
-      setDraft('')
-      clearAttachments()
-      void refetchChat()
-      void refetchSessions()
-    },
   })
 
   const cancelGen = useMutation({
     mutationFn: () =>
       api('accounts/' + account.accountId + '/protocol/chat/cancel', {
-        ...(sessionId ? { sessionId } : {}),
+        ...(activeSid ? { sessionId: activeSid } : {}),
       }),
     onSuccess: () => {
       notify('已向 Muse 发送停止生成指令')
@@ -857,26 +995,130 @@ function ProtocolLiveChat({
     },
   })
 
-  const visibleMessages = (chatData?.events ?? []).filter(
-    (e) =>
-      !e.isProactivePush &&
-      (e.text.trim().length > 0 || e.files.length > 0 || Boolean(e.html) || Boolean(e.card)) &&
-      (e.eventName === 'message.user' ||
-        e.eventName === 'message.assistant' ||
-        e.eventName === 'delta.presentation' ||
-        e.role === 'user' ||
-        e.role === 'assistant'),
+  // Pause polling when hidden; refresh once immediately when returning to foreground.
+  useEffect(() => {
+    if (typeof document === 'undefined') return
+    const onVisibility = () => {
+      const nextVisible = !document.hidden
+      setTabVisible(nextVisible)
+      if (nextVisible && online) void refetchChat()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => document.removeEventListener('visibilitychange', onVisibility)
+  }, [refetchChat, online])
+
+  // Switching sessions (or accounts) clears paginated history, drafts-in-flight and scroll memory.
+  useEffect(() => {
+    setOlder((prev) =>
+      prev.key === sessionKey &&
+      prev.events.length === 0 &&
+      prev.hasMore === null &&
+      prev.oldestSeq === null
+        ? prev
+        : { key: sessionKey, events: [], hasMore: null, oldestSeq: null },
+    )
+    setOlderError('')
+    setOlderLoading(false)
+    setOptimistic([])
+    pendingScrollRef.current = null
+    prevBaseRef.current = null
+  }, [sessionKey])
+
+  // Keep messages that slid out of the rolling tail window so paginated history never shows gaps.
+  useEffect(() => {
+    if (!chatData || isPlaceholderData) return
+    const previous = prevBaseRef.current
+    const currentSid = chatData.sessionId ?? ''
+    prevBaseRef.current = { key: sessionKey, sid: currentSid, events: baseEvents }
+    if (!previous || previous.key !== sessionKey || previous.sid !== currentSid) return
+    if (!previous.events.length) return
+    const baseKeys = new Set(baseEvents.map(chatEventKey))
+    const newOldest = oldestEventSeq(baseEvents)
+    const bridged = previous.events.filter((event) => {
+      if (baseKeys.has(chatEventKey(event))) return false
+      if (newOldest === null) return true
+      return event.seq < newOldest
+    })
+    if (!bridged.length) return
+    setOlder((cur) => {
+      const existing = cur.key === sessionKey ? cur.events : EMPTY_CHAT_EVENTS
+      const nextEvents = mergeChatEvents(existing, bridged)
+      if (nextEvents.length === existing.length) return cur
+      return {
+        key: sessionKey,
+        events: nextEvents,
+        hasMore: cur.key === sessionKey ? cur.hasMore : null,
+        oldestSeq: oldestEventSeq(nextEvents),
+      }
+    })
+  }, [chatData, baseEvents, isPlaceholderData, sessionKey])
+
+  const pendingOptimistic = useMemo(
+    () =>
+      optimistic.filter(
+        (opt) =>
+          opt.sessionKey === sessionKey &&
+          !mergedEvents.some(
+            (event) =>
+              isUserChatEvent(event) &&
+              event.seq > opt.baselineSeq &&
+              event.text.trim() === opt.text.trim(),
+          ),
+      ),
+    [optimistic, sessionKey, mergedEvents],
   )
 
-  const lastSig = visibleMessages.length
-    ? `${visibleMessages.at(-1)!.seq}:${visibleMessages.at(-1)!.text.length}:${visibleMessages.at(-1)!.files.length}:${visibleMessages.at(-1)!.html ? 1 : 0}`
+  // Drop optimistic bubbles as soon as the real `message.user` echo lands.
+  useEffect(() => {
+    if (pendingOptimistic.length === optimistic.length) return
+    setOptimistic(pendingOptimistic)
+  }, [pendingOptimistic, optimistic.length])
+
+  const lastVisible = visibleMessages.length
+    ? visibleMessages[visibleMessages.length - 1]
+    : null
+  const lastSig = lastVisible
+    ? `${lastVisible.seq}:${lastVisible.text.length}:${lastVisible.files.length}:${lastVisible.html ? 1 : 0}`
     : ''
 
   useEffect(() => {
     if (listRef.current) {
       listRef.current.scrollTop = listRef.current.scrollHeight
     }
-  }, [lastSig, sessionId])
+  }, [lastSig, sessionId, pendingOptimistic.length])
+
+  // Preserve the visual position after prepending older messages.
+  useLayoutEffect(() => {
+    const pending = pendingScrollRef.current
+    if (!pending) return
+    pendingScrollRef.current = null
+    const el = listRef.current
+    if (!el || pending.key !== sessionKey) return
+    const delta = el.scrollHeight - pending.height
+    if (delta > 0) el.scrollTop = pending.top + delta
+  }, [olderRev, sessionKey])
+
+  const timing: ProtocolTimingMeta | undefined = chatData?.timing
+  const syncMs = timing ? Math.max(1, Math.round(timing.totalMs)) : 0
+  const syncState: 'loading' | 'syncing' | 'cache' | 'live' | 'error' = !chatData
+    ? chatError
+      ? 'error'
+      : 'loading'
+    : chatData.cached && (chatData.stale || isFetching)
+      ? 'syncing'
+      : timing?.source === 'cache' || chatData.cached
+        ? 'cache'
+        : 'live'
+  const syncLabel =
+    syncState === 'error'
+      ? '同步失败'
+      : syncState === 'loading'
+        ? '同步中…'
+        : syncState === 'syncing'
+          ? '缓存快照 · 同步中…'
+          : syncState === 'cache'
+            ? `缓存秒开 · ${syncMs}ms`
+            : `已同步 · ${syncMs}ms`
 
   if (!online) {
     return (
@@ -892,13 +1134,100 @@ function ProtocolLiveChat({
     )
   }
 
+  const loadOlder = async () => {
+    if (!online || olderLoading || oldestCursor === null) return
+    const requestKey = sessionKey
+    const cursor = oldestCursor
+    setOlderLoading(true)
+    setOlderError('')
+    try {
+      const page = await protocolChatHistoryPage(account.accountId, {
+        sessionId: activeSid || undefined,
+        limit: CHAT_PAGE_SIZE,
+        beforeSeq: cursor,
+        mode: 'live',
+      })
+      if (sessionKeyRef.current !== requestKey) return
+      const pageEvents = page.events ?? []
+      const strictlyOlder = pageEvents.filter((event) => event.seq < cursor)
+      if (strictlyOlder.length) {
+        const el = listRef.current
+        pendingScrollRef.current = {
+          key: requestKey,
+          height: el?.scrollHeight ?? 0,
+          top: el?.scrollTop ?? 0,
+        }
+        setOlder((prev) => {
+          const existing = prev.key === requestKey ? prev.events : EMPTY_CHAT_EVENTS
+          const nextEvents = mergeChatEvents(existing, strictlyOlder)
+          const pageHasMore =
+            typeof page.hasMore === 'boolean' ? page.hasMore : pageEvents.length >= CHAT_PAGE_SIZE
+          return {
+            key: requestKey,
+            events: nextEvents,
+            oldestSeq: oldestEventSeq(nextEvents) ?? cursor,
+            hasMore: pageHasMore,
+          }
+        })
+        setOlderRev((rev) => rev + 1)
+      } else {
+        // Legacy servers ignore `beforeSeq` and hand back the same tail window: stop paging.
+        pendingScrollRef.current = null
+        setOlder((prev) => ({
+          key: requestKey,
+          events: prev.key === requestKey ? prev.events : EMPTY_CHAT_EVENTS,
+          oldestSeq: prev.key === requestKey ? prev.oldestSeq : null,
+          hasMore: false,
+        }))
+      }
+    } catch (err) {
+      if (sessionKeyRef.current === requestKey) {
+        pendingScrollRef.current = null
+        setOlderError((err as Error)?.message || '加载更早消息失败')
+      }
+    } finally {
+      if (sessionKeyRef.current === requestKey) setOlderLoading(false)
+    }
+  }
+
   const handleSend = () => {
     const text = draft.trim()
     if ((!text && attachments.length === 0) || uploading || sendMsg.isPending) return
-    sendMsg.mutate({
+    const sentAttachments = attachments.map((a) => ({ id: a.id, filename: a.filename }))
+    const optId = `optimistic-${Date.now()}-${++optimisticSeqRef.current}`
+    const requestKey = sessionKey
+    const payload: ProtocolSendChat = {
       text,
-      sessionId: sessionId || undefined,
-      attachmentIds: attachments.length ? attachments.map((a) => a.id) : undefined,
+      sessionId: activeSid || undefined,
+      attachmentIds: sentAttachments.length ? sentAttachments.map((a) => a.id) : undefined,
+    }
+    setOptimistic((prev) => [
+      ...prev,
+      {
+        id: optId,
+        sessionKey,
+        text,
+        attachmentNames: sentAttachments.map((a) => a.filename),
+        baselineSeq: maxSeq,
+      },
+    ])
+    setDraft('')
+    clearAttachments()
+    setLastSentAt(Date.now())
+    sendMsg.mutate(payload, {
+      onSuccess: () => {
+        if (sessionKeyRef.current !== requestKey) return
+        setLastSentAt(Date.now())
+        void refetchChat()
+      },
+      onError: (error) => {
+        // Only roll back into the session that originated this send.
+        if (sessionKeyRef.current === requestKey) {
+          setOptimistic((prev) => prev.filter((item) => item.id !== optId))
+          setDraft((cur) => (cur.trim() ? cur : text))
+        }
+        notify((error as Error)?.message || '发送失败，请稍后重试')
+      },
     })
   }
 
@@ -920,24 +1249,42 @@ function ProtocolLiveChat({
 
   return (
     <div className="flex flex-col gap-2.5 mt-3" style={{ height: 'calc(100vh - 300px)', minHeight: 360 }}>
-      {/* Session selector + live sync indicator */}
-      <div className="flex items-center gap-2">
+      {/* Session selector + sync timing capsule + actions */}
+      <div className="flex items-center gap-2 flex-wrap">
         <select
           aria-label="选择会话"
-          className="flex-1 text-xs py-1 px-2 min-w-0"
-          value={sessionId}
+          className="flex-1 text-xs py-1 px-2 min-w-[110px]"
+          value={selectValue}
           onChange={(e) => setSessionId(e.target.value)}
         >
           <option value="">主会话（默认）</option>
-          {(sessionData?.sessions ?? [])
-            .filter((s) => !s.isPrimary)
-            .map((s) => (
-              <option key={s.sessionId} value={s.sessionId}>
-                {s.title || `旁聊 ${s.sessionId.slice(0, 8)}`}
-                {sessionData?.activeSessionId === s.sessionId ? ' · 当前任务' : ''}
-              </option>
-            ))}
+          {extraSelectedSession && (
+            <option value={extraSelectedSession}>会话 {extraSelectedSession.slice(0, 8)}</option>
+          )}
+          {secondarySessions.map((s) => (
+            <option key={s.sessionId} value={s.sessionId}>
+              {s.title || `旁聊 ${s.sessionId.slice(0, 8)}`}
+              {activeTaskSessionId === s.sessionId ? ' · 当前任务' : ''}
+            </option>
+          ))}
         </select>
+        <span
+          role="status"
+          aria-live="polite"
+          className={'chat-sync-pill shrink-0 is-' + syncState}
+          title={
+            timing
+              ? `${timing.source === 'cache' ? '服务端缓存快照' : '实时 RPC 拉取'} · 耗时 ${timing.totalMs}ms${chatData?.stale ? ' · 后台刷新中' : ''}`
+              : '正在同步最新对话'
+          }
+        >
+          {syncState === 'loading' || syncState === 'syncing' ? (
+            <UiIcon icon="lucide:refresh-cw" size={10} className="animate-spin" />
+          ) : (
+            <i className="sync-dot" aria-hidden="true" />
+          )}
+          <span className="whitespace-nowrap">{syncLabel}</span>
+        </span>
         <button
           type="button"
           className={'tiny-btn shrink-0 ' + (injectOpen ? 'primary-mini' : '')}
@@ -954,10 +1301,7 @@ function ProtocolLiveChat({
           type="button"
           className="tiny-btn shrink-0"
           disabled={isFetching}
-          onClick={() => {
-            void refetchSessions()
-            void refetchChat()
-          }}
+          onClick={() => void refetchChat()}
         >
           <UiIcon icon="lucide:refresh-cw" size={11} className={isFetching ? 'animate-spin' : ''} />
           刷新
@@ -1044,101 +1388,155 @@ function ProtocolLiveChat({
         ref={listRef}
         className="flex-1 overflow-y-auto rounded-lg border border-[var(--hairline)] bg-[var(--surface-sunken)] p-3 space-y-2.5"
       >
-        {isLoading ? (
+        {canLoadOlder && (
+          <div className="flex flex-col items-center gap-1">
+            <button
+              type="button"
+              className="tiny-btn"
+              disabled={olderLoading}
+              onClick={() => void loadOlder()}
+            >
+              <UiIcon
+                icon={olderLoading ? 'lucide:loader-2' : 'lucide:chevron-up'}
+                size={11}
+                className={olderLoading ? 'animate-spin' : ''}
+              />
+              {olderLoading ? '加载更早消息…' : '加载更早消息'}
+            </button>
+            {olderError && (
+              <small className="text-[11px] text-[var(--danger)]">{olderError}</small>
+            )}
+          </div>
+        )}
+        {isLoading && !chatData ? (
           <div className="text-xs text-[var(--ink-muted)] text-center py-8">
             正在从 Meta Muse 网关拉取实时对话…
           </div>
-        ) : chatError ? (
+        ) : chatError && !chatData ? (
           <div className="text-xs text-[var(--danger)] text-center py-6">
             拉取对话失败：{(chatError as Error).message}
           </div>
-        ) : visibleMessages.length === 0 ? (
+        ) : visibleMessages.length === 0 && pendingOptimistic.length === 0 ? (
           <div className="text-xs text-[var(--ink-muted)] text-center py-8">
             该会话暂无消息，你可以在下方直接给 Muse 发一条消息。
           </div>
         ) : (
-          visibleMessages.map((m) => {
-            const isUser = m.eventName === 'message.user' || m.role === 'user'
-            if (m.isCommentary) {
+          <>
+            {visibleMessages.map((m) => {
+              const isUser = m.eventName === 'message.user' || m.role === 'user'
+              if (m.isCommentary) {
+                return (
+                  <div
+                    key={`${m.seq}-${m.messageId ?? 'c'}`}
+                    className="flex items-start gap-1.5 text-[11px] text-[var(--ink-muted)] px-2 py-1 rounded bg-[var(--surface-raised)] border border-[var(--hairline)]"
+                  >
+                    <UiIcon icon="lucide:sparkles" size={12} className="shrink-0 mt-0.5" />
+                    <span className="whitespace-pre-wrap break-words">{m.text}</span>
+                  </div>
+                )
+              }
               return (
                 <div
-                  key={`${m.seq}-${m.messageId ?? 'c'}`}
-                  className="flex items-start gap-1.5 text-[11px] text-[var(--ink-muted)] px-2 py-1 rounded bg-[var(--surface-raised)] border border-[var(--hairline)]"
+                  key={`${m.seq}-${m.messageId ?? 'm'}`}
+                  className={'flex flex-col ' + (isUser ? 'items-end' : 'items-start')}
                 >
-                  <UiIcon icon="lucide:sparkles" size={12} className="shrink-0 mt-0.5" />
-                  <span className="whitespace-pre-wrap break-words">{m.text}</span>
+                  <div
+                    className="max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed break-words"
+                    style={
+                      isUser
+                        ? { background: 'var(--brand)', color: 'var(--brand-ink)', whiteSpace: 'pre-wrap' }
+                        : {
+                            background: 'var(--surface-raised)',
+                            color: 'var(--ink)',
+                            border: '1px solid var(--hairline)',
+                          }
+                    }
+                  >
+                    {m.text && (isUser ? m.text : <MarkdownView content={m.text} />)}
+                    {!isUser && !m.isFinalReply && m.eventName === 'message.assistant' && (
+                      <span className="inline-block mt-1 text-[10px] text-[var(--ink-muted)]">
+                        · 生成中…
+                      </span>
+                    )}
+                    {m.html && <SandboxedHtmlPreview html={m.html} title="Muse HTML 产物" />}
+                    {m.card && (
+                      <div className="mt-1.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sunken)] px-2.5 py-2 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <strong className="text-xs text-[var(--ink)] truncate">{m.card.title}</strong>
+                          {m.card.status && <span className="rail-tag shrink-0">{m.card.status}</span>}
+                        </div>
+                        {m.card.subtitle && (
+                          <small className="block text-[var(--ink-secondary)]">{m.card.subtitle}</small>
+                        )}
+                        <div className="flex items-center gap-2 pt-0.5">
+                          {m.card.kind === 'browser_task' && (
+                            <button type="button" className="tiny-btn primary-mini" onClick={onOpenBrowser}>
+                              <UiIcon icon="lucide:monitor" size={11} />
+                              查看 VM 浏览器画面
+                            </button>
+                          )}
+                          {m.card.url && /^https?:\/\//i.test(m.card.url) && (
+                            <a
+                              href={m.card.url}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="tiny-btn"
+                            >
+                              <UiIcon icon="lucide:external-link" size={11} />
+                              打开链接
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    {m.files.length > 0 && (
+                      <div className="space-y-1.5">
+                        {m.files.map((f, idx) => (
+                          <ProtocolMediaCard
+                            key={`${f.path}-${idx}`}
+                            accountId={account.accountId}
+                            file={f}
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )
-            }
-            return (
-              <div
-                key={`${m.seq}-${m.messageId ?? 'm'}`}
-                className={'flex flex-col ' + (isUser ? 'items-end' : 'items-start')}
-              >
+            })}
+            {pendingOptimistic.map((opt) => (
+              <div key={opt.id} className="flex flex-col items-end">
                 <div
-                  className="max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed break-words"
-                  style={
-                    isUser
-                      ? { background: 'var(--brand)', color: 'var(--brand-ink)', whiteSpace: 'pre-wrap' }
-                      : {
-                          background: 'var(--surface-raised)',
-                          color: 'var(--ink)',
-                          border: '1px solid var(--hairline)',
-                        }
-                  }
+                  className="max-w-[92%] rounded-xl px-3 py-2 text-xs leading-relaxed break-words opacity-85"
+                  style={{
+                    background: 'var(--brand)',
+                    color: 'var(--brand-ink)',
+                    whiteSpace: 'pre-wrap',
+                  }}
                 >
-                  {m.text && (isUser ? m.text : <MarkdownView content={m.text} />)}
-                  {!isUser && !m.isFinalReply && m.eventName === 'message.assistant' && (
-                    <span className="inline-block mt-1 text-[10px] text-[var(--ink-muted)]">
-                      · 生成中…
-                    </span>
-                  )}
-                  {m.html && <SandboxedHtmlPreview html={m.html} title="Muse HTML 产物" />}
-                  {m.card && (
-                    <div className="mt-1.5 rounded-lg border border-[var(--hairline)] bg-[var(--surface-sunken)] px-2.5 py-2 space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <strong className="text-xs text-[var(--ink)] truncate">{m.card.title}</strong>
-                        {m.card.status && <span className="rail-tag shrink-0">{m.card.status}</span>}
-                      </div>
-                      {m.card.subtitle && (
-                        <small className="block text-[var(--ink-secondary)]">{m.card.subtitle}</small>
-                      )}
-                      <div className="flex items-center gap-2 pt-0.5">
-                        {m.card.kind === 'browser_task' && (
-                          <button type="button" className="tiny-btn primary-mini" onClick={onOpenBrowser}>
-                            <UiIcon icon="lucide:monitor" size={11} />
-                            查看 VM 浏览器画面
-                          </button>
-                        )}
-                        {m.card.url && /^https?:\/\//i.test(m.card.url) && (
-                          <a
-                            href={m.card.url}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="tiny-btn"
-                          >
-                            <UiIcon icon="lucide:external-link" size={11} />
-                            打开链接
-                          </a>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                  {m.files.length > 0 && (
-                    <div className="space-y-1.5">
-                      {m.files.map((f, idx) => (
-                        <ProtocolMediaCard
-                          key={`${f.path}-${idx}`}
-                          accountId={account.accountId}
-                          file={f}
-                        />
+                  {opt.text}
+                  {opt.attachmentNames.length > 0 && (
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      {opt.attachmentNames.map((name, idx) => (
+                        <span
+                          key={`${name}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px]"
+                          style={{ background: 'rgba(128,128,128,0.24)', color: 'inherit' }}
+                        >
+                          <UiIcon icon="lucide:paperclip" size={10} />
+                          <span className="max-w-[140px] truncate">{name}</span>
+                        </span>
                       ))}
                     </div>
                   )}
+                  <span className="mt-1 flex items-center justify-end gap-1 text-[10px] opacity-70">
+                    <UiIcon icon="lucide:loader-2" size={10} className="animate-spin" />
+                    发送中…
+                  </span>
                 </div>
               </div>
-            )
-          })
+            ))}
+          </>
         )}
       </div>
 
@@ -1254,7 +1652,14 @@ function ProtocolLiveChat({
           </div>
         </div>
         <div className="flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
-          <span>每 2.5 秒自动同步最新回复与执行步骤 · 支持粘贴或拖入附件</span>
+          <span>
+            {!tabVisible
+              ? '标签页在后台 · 已暂停轮询'
+              : hot
+                ? '活跃会话 · 每 2.5 秒自动同步最新回复'
+                : '空闲会话 · 每 10 秒轻量同步，实时推送即时刷新'}
+            {' · '}支持粘贴或拖入附件
+          </span>
           {account.taskId && (
             <button type="button" className="link text-[11px]" onClick={() => openTask(account.taskId!)}>
               查看批次任务证据 →

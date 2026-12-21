@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
-import type { Activity, Approval, BatchPreview, BatchStatus, DurableEvent } from '@muse/shared'
+import type { Account, Activity, Approval, BatchPreview, BatchStatus, DurableEvent } from '@muse/shared'
+import { prefetchProtocolChat } from './api'
 import {
   active,
   api,
@@ -26,6 +27,11 @@ import {
 import { MuseOfficeCanvas } from './MuseOfficeCanvas'
 
 const MOOD_ORDER: MuseMood[] = ['working', 'busy', 'sleeping', 'approval', 'error', 'offline']
+
+/** Warm the protocol chat snapshot when hovering/focusing an online Muse entry point. */
+function warmProtocolChat(a: Account): void {
+  if (a.driver === 'protocol' && a.connection === 'online') prefetchProtocolChat(a.accountId)
+}
 
 function BatchRailRow({ batch }: { batch: BatchPreview }) {
   const { data: status } = useData<BatchStatus>('batches/' + batch.id)
@@ -341,7 +347,11 @@ export function Overview() {
               filterQuery={search}
               focusGroup={focusGroup}
               onClearFocus={() => setFocusGroup('')}
-              onSelectAccount={(id) => openAccount(id)}
+              onSelectAccount={(id) => {
+                const target = accounts.find((a) => a.accountId === id)
+                if (target) warmProtocolChat(target)
+                openAccount(id)
+              }}
             />
           ) : (
             <div className="avatar-matrix">
@@ -353,6 +363,8 @@ export function Overview() {
                     key={a.accountId}
                     className="matrix-tile"
                     onClick={() => openAccount(a.accountId)}
+                    onMouseEnter={() => warmProtocolChat(a)}
+                    onFocus={() => warmProtocolChat(a)}
                     title={`${a.name} (${a.tags.join('/') || '未分组'}) · ${meta.label}\n${a.step}`}
                   >
                     <span className="tile-index" aria-hidden="true">
@@ -501,6 +513,8 @@ export function Overview() {
                       key={acc.accountId}
                       className="rail-item clickable"
                       onClick={() => openAccount(acc.accountId)}
+                      onMouseEnter={() => warmProtocolChat(acc)}
+                      onFocus={() => warmProtocolChat(acc)}
                     >
                       <MuseAvatar account={acc} now={now} size={34} />
                       <div className="min-w-0 flex-1 text-left">
@@ -561,6 +575,8 @@ export function Overview() {
                   key={ev.id}
                   className="flex items-center gap-2 py-1 px-1.5 rounded border-0 bg-transparent text-left hover:bg-[var(--surface-hover)] min-h-0"
                   onClick={() => openAccount(ev.accountId)}
+                  onMouseEnter={() => acc && warmProtocolChat(acc)}
+                  onFocus={() => acc && warmProtocolChat(acc)}
                 >
                   <small className="font-mono shrink-0 text-[11px]">{clock(ev.at, zone)}</small>
                   {acc && <MuseAvatar account={acc} now={now} size={20} />}

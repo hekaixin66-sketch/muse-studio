@@ -1293,6 +1293,7 @@ export class Fleet {
   }
   async close() {
     this.closed = true
+    this.connector.abortAll()
     for (const timer of this.timers) clearTimeout(timer)
     this.subscriptions.forEach((c) => c.abort())
     await this.dispatch.close()

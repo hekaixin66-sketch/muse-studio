@@ -120,7 +120,7 @@ type OutboxRow = {
  * - Tokens are SHA-256 hashed in DPAPI Vault (cached in-process) and revoked on reauth/delete.
  */
 export class ConnectorDriver implements MuseDriver {
-  private waiters = new Map<string, Set<() => void>>()
+  private waiters = new Map<string, Set<(reason: 'wake' | 'abort') => void>>()
   constructor(
     protected vault: Vault,
     private db?: Store,
@@ -168,11 +168,14 @@ export class ConnectorDriver implements MuseDriver {
   async issueToken(accountId: string): Promise<string> {
     const token = 'mc_' + randomBytes(24).toString('hex')
     await this.vault.set('connector-token-' + accountId, sha256(token))
+    // Abort any long-pollers using the previous token so they cannot claim future tasks.
+    this.abortWaiters(accountId)
     return token
   }
 
   async revokeToken(accountId: string): Promise<void> {
     await this.vault.delete('connector-token-' + accountId)
+    this.abortWaiters(accountId)
   }
 
   async hasToken(accountId: string): Promise<boolean> {
@@ -234,16 +237,24 @@ export class ConnectorDriver implements MuseDriver {
     }
   }
 
-  private wakeWaiters(accountId: string) {
+  private notifyWaiters(accountId: string, reason: 'wake' | 'abort') {
     const set = this.waiters.get(accountId)
     if (!set) return
     this.waiters.delete(accountId)
-    for (const wake of [...set]) wake()
+    for (const notify of [...set]) notify(reason)
+  }
+
+  private wakeWaiters(accountId: string) {
+    this.notifyWaiters(accountId, 'wake')
+  }
+
+  abortWaiters(accountId: string) {
+    this.notifyWaiters(accountId, 'abort')
   }
 
   private registerWaiter(accountId: string) {
-    let resolve!: () => void
-    const promise = new Promise<void>((r) => {
+    let resolve!: (reason: 'wake' | 'abort') => void
+    const promise = new Promise<'wake' | 'abort'>((r) => {
       resolve = r
     })
     let set = this.waiters.get(accountId)
@@ -251,13 +262,13 @@ export class ConnectorDriver implements MuseDriver {
       set = new Set()
       this.waiters.set(accountId, set)
     }
-    const wake = () => resolve()
-    set.add(wake)
+    const notify = (reason: 'wake' | 'abort') => resolve(reason)
+    set.add(notify)
     const owner = set
     return {
       promise,
       dispose: () => {
-        owner.delete(wake)
+        owner.delete(notify)
         if (!owner.size && this.waiters.get(accountId) === owner) this.waiters.delete(accountId)
       },
     }
@@ -373,7 +384,7 @@ export class ConnectorDriver implements MuseDriver {
         const onAbort = () => settle('abort')
         if (signal?.aborted) return settle('abort')
         signal?.addEventListener('abort', onAbort, { once: true })
-        waiter.promise.then(() => settle('wake'))
+        waiter.promise.then((reason) => settle(reason))
       })
       waiter.dispose()
       if (outcome === 'abort') return null
@@ -671,6 +682,10 @@ export class ConnectorDriver implements MuseDriver {
 
   wakeAll() {
     for (const accountId of [...this.waiters.keys()]) this.wakeWaiters(accountId)
+  }
+
+  abortAll() {
+    for (const accountId of [...this.waiters.keys()]) this.abortWaiters(accountId)
   }
 
   async reconcile(accountId: string, cursor?: SyncCursor): Promise<SyncResult> {

@@ -123,14 +123,34 @@ curl -X POST http://127.0.0.1:4317/api/dispatch/submit \
 - 携带 `dryRun: true` 时仅返回目标预演计划而不实际下发；
 - 正式下发会自动附加 `[API]` 审计前缀，并严格遵守单账号单任务队列、真实/模拟隔离与 Sentinel 审批红线。
 
-## 6. Custom Connector 接入与本机 MCP Server（12 工具）
+## 6. Custom Connector Hub v2 接入与本机 MCP Server（12 工具）
 
-### Custom Connector
+### Custom Connector Hub v2 & 官方零依赖 Worker SDK
 1. 在「新增账号」中创建 `ConnectorDriver` 账号；
-2. 打开该账号抽屉 →「账号信息」→ 生成接入令牌；
-3. 携带 `Authorization: Bearer <token>` 调用：
-   - `POST http://127.0.0.1:4317/api/connector/<accountId>/pull-task`
-   - `POST http://127.0.0.1:4317/api/connector/<accountId>/report`
+2. 打开该账号抽屉 →「账号信息」→ **Connector 控制台** → 生成接入令牌（也支持批量签发 `POST /api/connector/batch-tokens` 与一键撤销 `DELETE /api/accounts/:id/connector-token`）；
+3. 直接使用内置零依赖 Worker CLI（纯 Node 22 ESM，跨平台支持 Windows / macOS / Linux）：
+
+```bash
+# 快速回显测试（长轮询 20s + 心跳 10s + 自动下载附件）
+node scripts/connector-worker.mjs \
+  --url http://127.0.0.1:4317 \
+  --account <accountId> \
+  --token <mc_token> \
+  --wait 20 --heartbeat 10 --download-dir ./worker-files --echo
+
+# 接管真实外部命令（stdout 实时 SSE 流式回传，支持控制台一键取消）
+node scripts/connector-worker.mjs \
+  --account <accountId> \
+  --token <mc_token> \
+  --exec "node my-agent.mjs"
+```
+
+4. 如需自研第三方 Worker，携带 `Authorization: Bearer <token>` 调用以下协议端点：
+   - `POST /api/connector/<accountId>/pull-task?waitSec=0..25`（长轮询领取租约与附件清单）
+   - `POST /api/connector/<accountId>/heartbeat`（续期租约、上报主机元数据、推送实时 `delta` 流并接收 `cancelRequested`）
+   - `GET /api/connector/<accountId>/attachments/<uploadId>`（带跨账号隔离校验的多模态附件下载）
+   - `POST /api/connector/<accountId>/report`（支持严格 `leaseId` 校验防 `409` 冲突与 `artifacts` 产物回传）
+   - 管理侧接口：`GET /api/accounts/<accountId>/connector/info`、`POST /api/accounts/<accountId>/connector/cancel`、`DELETE /api/accounts/<accountId>/connector-token`、`POST /api/connector/batch-tokens`。
 
 ### 本机 MCP Server（12 工具）
 

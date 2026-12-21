@@ -1494,7 +1494,7 @@ export function AccountDrawer({
   const connectorWorker = connectorState?.worker
   const connectorWorkerOnline = Boolean(connectorWorker?.online)
   const connectorOrigin =
-    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:47821'
+    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:4317'
   const connectorWorkerCommand = connectorCred
     ? `node scripts/connector-worker.mjs --url ${connectorOrigin} --account ${a.accountId} --token ${connectorCred.token} --wait 20 --heartbeat 10 --echo`
     : ''

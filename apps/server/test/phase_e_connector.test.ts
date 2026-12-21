@@ -461,7 +461,7 @@ test('Phase E: attachments pass through to connectors and reject cross-account d
   assert.deepEqual(download.rawPayload, bytes)
   assert.equal(download.headers['x-content-type-options'], 'nosniff')
   assert.equal(download.headers['content-security-policy'], "sandbox; default-src 'none'")
-  assert.equal(download.headers['content-disposition'], 'attachment')
+  assert.match(String(download.headers['content-disposition']), /^attachment;\s*filename\*=UTF-8''/)
   assert.equal(download.headers['content-type'], 'image/png')
 
   // No/bad token -> 401

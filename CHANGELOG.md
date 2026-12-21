@@ -4,6 +4,19 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-21
+
+### Added
+- **Phase E — Muse Connector Hub v2 (Protocol Upgrade, Zero-Dependency Worker SDK & Live Control Panel)**:
+  - **Long-Polling & Instant Wakeup (`POST /api/connector/:id/pull-task?waitSec=0..25`)**: In-memory per-account waiter wakeup triggered immediately by `dispatch()`, with automatic abort on client disconnect, token rotation/revocation, or server shutdown (default `waitSec=0` remains 100% backward-compatible).
+  - **Heartbeat Lease Renewal, Live Streaming & Cancellation (`POST /api/connector/:id/heartbeat`)**: Renews active task leases, tracks worker telemetry (`hostname`, `platform`, `version`, `pid`, `lastSeenAt`), streams real-time stdout `delta` chunks directly into the SSE event hub, and delivers operator `cancelRequested` signals.
+  - **Strict Lease Conflict Guard (HTTP 409) & Artifact Ingestion**: Validates `leaseId` on report/heartbeat to block stale or reclaimed workers (`409 Conflict`) and persists structured `report.artifacts` (`text` / `file` / `url`) into SQLite `artifacts`.
+  - **Multimodal Attachment Passthrough & Cross-Account Isolation (`GET /api/connector/:id/attachments/:uploadId`)**: Exposes staged attachment metadata in leased tasks and streams files over Bearer-authenticated downloads with strict per-account ownership checks (`403` on cross-account access) and `nosniff` + `sandbox` + RFC 5987 `attachment` headers.
+  - **Connector Management APIs**: Added `GET /api/accounts/:id/connector/info`, `DELETE /api/accounts/:id/connector-token`, `POST /api/accounts/:id/connector/cancel`, and `POST /api/connector/batch-tokens`.
+  - **Official Zero-Dependency Worker SDK & CLI (`scripts/connector-worker.mjs`)**: Pure Node 22 ESM CLI supporting `--url`, `--account`, `--token`, `--wait`, `--heartbeat`, `--echo`, cross-platform `--exec` (PowerShell `-EncodedCommand` / POSIX `sh`), `--download-dir`, `--once`, live stdout delta streaming, cancellation termination, and graceful shutdown.
+  - **Frontend Connector Control Panel (`apps/web/src/now.tsx`, `apps/web/src/api.ts`)**: Live 5s worker telemetry panel showing online badge, host/platform metadata, outbox queue counters, active lease countdown + cancel button, token issue/rotate/revoke actions, and 1-click copy helpers for Token, Worker CLI launch command, and `curl` test command.
+  - **End-to-End Automated Tests (`apps/server/test/phase_e_connector.test.ts`)**: 7 new tests covering long-poll wakeup, heartbeat streaming & cancellation, 409 lease conflict & artifacts, attachment cross-account isolation, token revocation & batch issuance, and real subprocess E2E runs of `scripts/connector-worker.mjs` (`--echo` & `--exec`).
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

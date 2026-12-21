@@ -423,9 +423,13 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
       req.headers.authorization,
       params.uploadId,
     )
+    const encoded = encodeURIComponent(item.filename).replace(
+      /['()*]/g,
+      (c) => '%' + c.charCodeAt(0).toString(16),
+    )
     reply.header('X-Content-Type-Options', 'nosniff')
     reply.header('Content-Security-Policy', "sandbox; default-src 'none'")
-    reply.header('Content-Disposition', 'attachment')
+    reply.header('Content-Disposition', `attachment; filename*=UTF-8''${encoded}`)
     reply.header('Content-Length', item.size)
     reply.type(item.mimeType)
     return reply.send(createReadStream(item.localPath))

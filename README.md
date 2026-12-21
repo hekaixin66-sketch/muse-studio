@@ -50,8 +50,9 @@
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
   - 参考 **Pi Agent** 设计：支持 **一键提示词注入中心**（单号直注 / 全舰队批量注入 / `/模板别名` 快捷触发）、**按需加载 Skills 技能库**、**SQLite 持久化会话树与任意节点分叉 (`/tree` & Fork)**、**`/compact` 上下文压缩导出**与**运行中 Steering 实时纠偏**；
   - 新建批次内置 **AI 拆解分片（最高 50 路）**，支持 **广播 / 分片并发 (`{{item}}`) / 负载均衡挑单 (`least_busy`)**，以及确定性 SQL 指标 + 10 路分层 Map-Reduce 批次总结。
-- **受控外部任务分发接口（REST API + 12 工具 MCP Server）**：
+- **受控外部任务分发接口（REST API + Connector Hub v2 + 12 工具 MCP Server）**：
   - 签发本地加密保险库保护的专属分发密钥，供外部脚本、n8n 或其他 AI 编排器调用 `POST /api/dispatch/submit`（支持 `dryRun` 预演、`[API]` 审计标记与单账号串行防重）；
+  - **Muse Connector Hub v2 & 零依赖 Worker SDK（`scripts/connector-worker.mjs`）**：支持长轮询即时唤醒（`waitSec=0..25`）、心跳续租与实时 SSE 流式输出、活跃任务取消、严格租约 `409` 保护、跨账号隔离的多模态附件直传下载，以及前端连接器实时控制台；
   - 内置标准 `stdio` MCP Server（12 工具）与定时巡检/自动日报归档。
 - **安全与合规边界**：
   - 真实账号与模拟账号严格隔离，严禁跨驱动混发；

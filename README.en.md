@@ -48,8 +48,9 @@
   - One-click presets for **OpenAI / DeepSeek / SiliconFlow / OpenRouter / local Ollama (no API key required)**, proxy-routed LLM calls, model listing, connection diagnostics, and **AI Shard Batch Planner** (up to 50 shards via `POST /api/batches/plan`);
   - **Pi-Agent-Inspired Control Deck**: **One-Click Prompt Injection Hub** (single-Muse & fleet-wide injection + `/<slug>` slash templates), progressive-disclosure **Skills** (`load_skill`), persistent SQLite **Session Tree & Branch Forking** (`/tree`, `/compact`, `.md` export), and mid-flight **Steering** course-correction;
   - Supports **Broadcast**, **Sharded Map-Reduce (`{{item}}`)**, and **Least-Busy Load Balancing**, plus deterministic SQL metrics paired with 10-way hierarchical batch summarization.
-- **Controlled External Task Dispatch (REST API + 12-Tool MCP Server)**:
+- **Controlled External Task Dispatch (REST API + Connector Hub v2 + 12-Tool MCP Server)**:
   - Issue vault-protected `md_...` Dispatch API keys for external scripts, n8n, or orchestrators to call `POST /api/dispatch/submit` (`dryRun` preview, `[API]` audit prefix, single-task-per-account queue);
+  - **Muse Connector Hub v2 & Zero-Dependency Worker SDK (`scripts/connector-worker.mjs`)**: Long-polling instant wakeup (`waitSec=0..25`), heartbeat lease renewal with live SSE delta streaming, active task cancellation, strict `409` lease conflict guard, cross-account-isolated multimodal attachment downloads, batch token issuance, and a live frontend Connector Control Panel;
   - Built-in local `stdio` MCP Server (12 tools) and scheduled daily digest / health check routines.
 - **Security & Compliance Boundaries**:
   - Strict real vs. mock account isolation preventing cross-driver batch mixing;

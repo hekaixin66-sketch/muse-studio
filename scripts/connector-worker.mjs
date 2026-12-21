@@ -18,7 +18,7 @@ Usage:
   node scripts/connector-worker.mjs --account <id> --token <token> [options]
 
 Options:
-  --url <url>            Muse server URL (env MUSE_URL, default http://127.0.0.1:47821)
+  --url <url>            Muse server URL (env MUSE_URL, default http://127.0.0.1:4317)
   --account <id>         Connector account id (env MUSE_ACCOUNT_ID)
   --token <token>        Connector bearer token (env MUSE_CONNECTOR_TOKEN)
   --wait <sec>           Long-poll wait seconds, 0..25 (default 20)
@@ -32,7 +32,7 @@ Options:
 
 function parseArgs(argv) {
   const opts = {
-    url: process.env.MUSE_URL || 'http://127.0.0.1:47821',
+    url: process.env.MUSE_URL || 'http://127.0.0.1:4317',
     account: process.env.MUSE_ACCOUNT_ID || '',
     token: process.env.MUSE_CONNECTOR_TOKEN || '',
     wait: 20,

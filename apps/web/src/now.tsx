@@ -4,6 +4,7 @@ import type {
   Account,
   AccountProxyMode,
   BrowserChoice,
+  ConnectorAccountInfo,
   ConnectorTokenResponse,
   DriverKind,
   DurableEvent,
@@ -17,6 +18,7 @@ import type {
   ProxyTestResult,
 } from '@muse/shared'
 import { MarkdownView, SandboxedHtmlPreview } from './markdown'
+import { cancelConnectorTask, connectorInfo, revokeConnectorToken } from './api'
 import {
   api,
   AttachmentStrip,
@@ -1303,6 +1305,13 @@ export function AccountDrawer({
     },
   })
 
+  const { data: connectorState, refetch: refetchConnector } = useQuery<ConnectorAccountInfo>({
+    queryKey: ['accounts/' + a.accountId + '/connector/info'],
+    queryFn: () => connectorInfo(a.accountId),
+    enabled: a.driver === 'connector',
+    refetchInterval: a.driver === 'connector' ? 5000 : false,
+  })
+
   useEffect(() => {
     if (protoInfo) {
       setAcctProxyMode(protoInfo.proxyMode)
@@ -1363,8 +1372,28 @@ export function AccountDrawer({
     mutationFn: () => api<ConnectorTokenResponse>('accounts/' + a.accountId + '/connector-token', {}),
     onSuccess: (res) => {
       setConnectorCred(res)
+      void refetchConnector()
       void client.invalidateQueries({ queryKey: ['accounts'] })
       notify('令牌已生成，请配置客户端并发起首次 pull-task 握手后上线')
+    },
+  })
+
+  const revokeToken = useMutation({
+    mutationFn: () => revokeConnectorToken(a.accountId),
+    onSuccess: () => {
+      setConnectorCred(null)
+      void refetchConnector()
+      void client.invalidateQueries({ queryKey: ['accounts'] })
+      notify('Connector 令牌已撤销')
+    },
+  })
+
+  const cancelTask = useMutation({
+    mutationFn: (taskId: string) => cancelConnectorTask(a.accountId, taskId),
+    onSuccess: () => {
+      void refetchConnector()
+      void client.invalidateQueries({ queryKey: ['accounts'] })
+      notify('已发送取消信号，等待 Worker 心跳确认')
     },
   })
 
@@ -1461,6 +1490,34 @@ export function AccountDrawer({
     if (!t || a.tags.includes(t)) return
     saveTags.mutate([...a.tags, t])
   }
+
+  const connectorWorker = connectorState?.worker
+  const connectorWorkerOnline = Boolean(connectorWorker?.online)
+  const connectorOrigin =
+    typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:47821'
+  const connectorWorkerCommand = connectorCred
+    ? `node scripts/connector-worker.mjs --url ${connectorOrigin} --account ${a.accountId} --token ${connectorCred.token} --wait 20 --heartbeat 10 --echo`
+    : ''
+  const connectorCurlCommand = connectorCred
+    ? `curl -sS -X POST "${connectorOrigin}${connectorCred.pullUrl}?waitSec=0" -H "Authorization: Bearer ${connectorCred.token}"`
+    : ''
+  const copyConnectorText = (text: string, message: string) => {
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => notify(message))
+      .catch(() => notify('无法自动复制，请手动选择文本'))
+  }
+  const connectorQueue: Array<[string, number]> = [
+    ['待拉取', connectorState?.queue.available ?? 0],
+    [
+      '执行中',
+      (connectorState?.queue.leased ?? 0) + (connectorState?.queue.acknowledged ?? 0),
+    ],
+    ['已完成', connectorState?.queue.completed ?? 0],
+    ['失败', connectorState?.queue.failed ?? 0],
+  ]
+  const activeLease = connectorState?.activeLease
+  const leaseRemainingMs = activeLease ? Date.parse(activeLease.leaseExpiresAt) - now : 0
 
   return (
     <Overlay
@@ -1885,44 +1942,205 @@ export function AccountDrawer({
             )}
 
             {a.driver === 'connector' && (
-              <div className="well space-y-2">
-                <div className="flex items-center justify-between">
-                  <strong className="text-xs">Custom Connector 接入</strong>
-                  <button
-                    className="tiny-btn primary-mini"
-                    disabled={issueToken.isPending}
-                    onClick={() => issueToken.mutate()}
-                  >
-                    {connectorCred ? '轮换令牌' : '生成接入令牌'}
-                  </button>
-                </div>
-                {connectorCred ? (
-                  <div className="space-y-1.5 font-mono text-[11px] break-all">
-                    <div className="flex items-start justify-between gap-2">
-                      <span>Token: {connectorCred.token}</span>
+              <div className="well space-y-3 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <strong className="text-xs">Connector 控制台</strong>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      className="tiny-btn primary-mini"
+                      disabled={issueToken.isPending}
+                      onClick={() => issueToken.mutate()}
+                    >
+                      {connectorState?.hasToken || connectorCred ? '轮换令牌' : '生成接入令牌'}
+                    </button>
+                    {(connectorState?.hasToken || connectorCred) && (
                       <button
                         type="button"
-                        className="tiny-btn shrink-0 font-sans"
-                        onClick={() => {
-                          void navigator.clipboard
-                            ?.writeText(connectorCred.token)
-                            .then(() => notify('已复制 Connector 令牌'))
-                            .catch(() => notify('无法自动复制，请手动选择令牌'))
+                        className="tiny-btn"
+                        style={{
+                          color: 'var(--danger)',
+                          borderColor: 'var(--danger-border)',
+                          background: 'var(--danger-bg)',
                         }}
+                        disabled={revokeToken.isPending}
+                        onClick={() => revokeToken.mutate()}
                       >
-                        <UiIcon icon="lucide:copy" size={11} />
-                        复制令牌
+                        {revokeToken.isPending ? '撤销中…' : '撤销令牌'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="space-y-1 text-[11px] text-[var(--ink-secondary)]">
+                  <div className="flex justify-between items-center gap-2">
+                    <span>Worker 状态</span>
+                    <span
+                      className={'rail-tag shrink-0 ' + (connectorWorkerOnline ? '' : 'warn')}
+                      style={
+                        connectorWorkerOnline
+                          ? {
+                              color: 'var(--ok)',
+                              borderColor: 'var(--ok-border, var(--hairline))',
+                              background: 'var(--ok-bg, var(--surface-raised))',
+                            }
+                          : {
+                              color: 'var(--danger)',
+                              borderColor: 'var(--danger-border)',
+                              background: 'var(--danger-bg)',
+                            }
+                      }
+                    >
+                      {connectorWorkerOnline ? '在线' : '离线'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>主机名</span>
+                    <span className="font-mono truncate max-w-[180px]">
+                      {connectorWorker?.hostname || '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>平台</span>
+                    <span className="font-mono truncate max-w-[180px]">
+                      {connectorWorker
+                        ? [connectorWorker.platform, connectorWorker.version, connectorWorker.pid ? `PID ${connectorWorker.pid}` : '']
+                            .filter(Boolean)
+                            .join(' · ') || '—'
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>最近心跳</span>
+                    <span className="font-mono">
+                      {connectorWorker ? clock(connectorWorker.lastSeenAt, zone, true) : '—'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between gap-2">
+                    <span>接入令牌</span>
+                    <span>{connectorState ? (connectorState.hasToken ? '已签发' : '未签发') : '—'}</span>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-4 gap-1.5 text-center">
+                  {connectorQueue.map(([label, value]) => (
+                    <div
+                      key={label}
+                      className="rounded border border-[var(--hairline)] bg-[var(--surface-raised)] px-1 py-1.5 min-w-0"
+                    >
+                      <div className="font-mono text-sm leading-none">{value}</div>
+                      <small className="block text-[10px] mt-1">{label}</small>
+                    </div>
+                  ))}
+                </div>
+
+                {activeLease && (
+                  <div
+                    className="rounded border p-2 space-y-1.5 text-[11px] min-w-0"
+                    style={{
+                      borderColor: 'var(--warn-border)',
+                      background: 'var(--warn-bg)',
+                    }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <strong className="text-xs">活跃租约</strong>
+                      <span className="font-mono shrink-0">
+                        {leaseRemainingMs > 0
+                          ? `租约剩余 ${Math.ceil(leaseRemainingMs / 1000)}s`
+                          : '租约已过期'}
+                      </span>
+                    </div>
+                    <div className="font-mono break-all">任务 ID：{activeLease.taskId}</div>
+                    <div className="break-words text-[var(--ink-secondary)]">
+                      指令：{activeLease.instruction}
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <small className="min-w-0">
+                        第 {activeLease.attempts} 次租约
+                        {activeLease.cancelRequested ? ' · 已请求取消' : ''}
+                      </small>
+                      <button
+                        type="button"
+                        className="tiny-btn shrink-0"
+                        style={{
+                          color: 'var(--danger)',
+                          borderColor: 'var(--danger-border)',
+                          background: 'var(--danger-bg)',
+                        }}
+                        disabled={cancelTask.isPending}
+                        onClick={() => cancelTask.mutate(activeLease.taskId)}
+                      >
+                        {cancelTask.isPending ? '取消中…' : '取消任务'}
                       </button>
                     </div>
-                    <div>Pull: POST {connectorCred.pullUrl}</div>
-                    <div>Report: POST {connectorCred.reportUrl}</div>
+                  </div>
+                )}
+
+                {connectorCred ? (
+                  <div className="space-y-2 font-mono text-[11px] min-w-0">
+                    <div className="rounded border border-[var(--hairline)] bg-[var(--surface-raised)] p-2 space-y-1.5 min-w-0">
+                      <div className="flex items-start justify-between gap-2 min-w-0">
+                        <span className="break-all min-w-0">Token: {connectorCred.token}</span>
+                        <button
+                          type="button"
+                          className="tiny-btn shrink-0 font-sans"
+                          onClick={() =>
+                            copyConnectorText(connectorCred.token, '已复制 Connector 令牌')
+                          }
+                        >
+                          <UiIcon icon="lucide:copy" size={11} />
+                          复制令牌
+                        </button>
+                      </div>
+                      <div className="break-all">Pull: POST {connectorCred.pullUrl}</div>
+                      <div className="break-all">Report: POST {connectorCred.reportUrl}</div>
+                    </div>
+                    <div className="rounded border border-[var(--hairline)] bg-[var(--surface-raised)] p-2 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-sans text-[11px] text-[var(--ink-secondary)]">
+                          启动 Worker 命令
+                        </span>
+                        <button
+                          type="button"
+                          className="tiny-btn shrink-0 font-sans"
+                          onClick={() =>
+                            copyConnectorText(connectorWorkerCommand, '已复制 Worker 启动命令')
+                          }
+                        >
+                          <UiIcon icon="lucide:copy" size={11} />
+                          复制启动命令
+                        </button>
+                      </div>
+                      <div className="break-all whitespace-pre-wrap select-all">
+                        {connectorWorkerCommand}
+                      </div>
+                    </div>
+                    <div className="rounded border border-[var(--hairline)] bg-[var(--surface-raised)] p-2 space-y-1.5 min-w-0">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-sans text-[11px] text-[var(--ink-secondary)]">
+                          curl 测试命令
+                        </span>
+                        <button
+                          type="button"
+                          className="tiny-btn shrink-0 font-sans"
+                          onClick={() =>
+                            copyConnectorText(connectorCurlCommand, '已复制 curl 测试命令')
+                          }
+                        >
+                          <UiIcon icon="lucide:copy" size={11} />
+                          复制 curl 命令
+                        </button>
+                      </div>
+                      <div className="break-all whitespace-pre-wrap select-all">
+                        {connectorCurlCommand}
+                      </div>
+                    </div>
                     <small className="block font-sans">
                       令牌仅显示一次，哈希已通过本机安全凭据库加密存储。请配置客户端并发起首次 pull-task 握手后自动上线。
                     </small>
                   </div>
                 ) : (
                   <small className="block">
-                    生成专属 Bearer 令牌后，在真实 Muse Custom Connector 中配置拉取任务与回传进度；首次认证握手后账号将自动上线。
+                    生成专属 Bearer 令牌后，启动官方零依赖 Worker 即可长轮询拉取任务、下载多模态附件、心跳续租并实时回传进度；首次认证后账号自动上线。
                   </small>
                 )}
               </div>

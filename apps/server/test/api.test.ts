@@ -43,7 +43,8 @@ test('API contracts, local agent intents, confirmation gate and mock-only decisi
   const { app, request, fleet } = await setup(t)
   assert.equal(Responses.accounts.parse(await request('accounts')).length, 50)
   const connector = await request('accounts', { driver: 'connector', name: '拉取', tags: [] })
-  assert.equal(connector.capabilities.liveEvents, false)
+  assert.equal(connector.capabilities.liveEvents, true)
+  assert.equal(connector.capabilities.cancellation, true)
   assert.equal(connector.capabilities.historyReconciliation, true)
   assert.equal(
     (await request('accounts/' + connector.accountId, { tags: ['测试'] }, 'PATCH')).tags[0],

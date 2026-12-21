@@ -5,6 +5,11 @@ import type {
   AccountProxyUpdate,
   Approval,
   BrowserChoice,
+  ConnectorAccountInfo,
+  ConnectorBatchTokensRequest,
+  ConnectorBatchTokensResponse,
+  ConnectorHeartbeatRequest,
+  ConnectorHeartbeatResponse,
   ConnectorReport,
   CreateAccount,
   DispatchApiStatus,
@@ -22,7 +27,7 @@ import type {
 import type { z } from 'zod'
 import { Store } from '../db/store.js'
 import { MockDriver, eventBase, now } from '../drivers/mock.js'
-import { ConnectorDriver } from '../drivers/adapters.js'
+import { ConnectorDriver, HttpError } from '../drivers/adapters.js'
 import {
   BridgeError,
   detectPythonRuntime,
@@ -627,6 +632,8 @@ export class Fleet {
       this.db.run('DELETE FROM protocol_accounts WHERE accountId=?', id)
       this.db.run('DELETE FROM connector_outbox WHERE accountId=?', id)
       this.db.run('DELETE FROM connector_events WHERE accountId=?', id)
+      this.db.run('DELETE FROM connector_meta WHERE accountId=?', id)
+      this.db.run('DELETE FROM connector_task_extras WHERE accountId=?', id)
       this.db.run('DELETE FROM batch_assignments WHERE accountId=?', id)
       this.db.run(
         'DELETE FROM dispatch_attempts WHERE taskId IN (SELECT id FROM tasks WHERE accountId=?)',
@@ -726,13 +733,79 @@ export class Fleet {
       reportUrl: `/api/connector/${id}/report`,
     }
   }
-  async connectorPull(id: string, authHeader: string | undefined) {
+  private async touchConnectorPresence(id: string, seenAt: number) {
+    const current = this.registry.get(id)
+    if (current.connection === 'online' && current.syncedAt && seenAt - Date.parse(current.syncedAt) < 10_000)
+      return
+    const wasOffline = current.connection !== 'online'
+    await this.db.write(() => {
+      const fresh = this.registry.get(id)
+      if (fresh.connection !== 'online') {
+        this.journal.append({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'online',
+          freshness: 'reconciled',
+        })
+      } else {
+        this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+      }
+    }, true)
+    if (wasOffline) this.dispatch.pump()
+  }
+
+  async connectorPull(
+    id: string,
+    authHeader: string | undefined,
+    waitSec = 0,
+    signal?: AbortSignal,
+  ) {
     const a = this.registry.get(id)
     if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
     if (a.connection === 'auth_required' || !(await this.connector.verifyToken(id, authHeader)))
       throw new Error('Connector 令牌无效')
     const seenAt = Date.now()
     this.connectorSeen.set(id, seenAt)
+    const wait = Math.max(0, Math.min(25, Number.isFinite(waitSec) ? waitSec : 0))
+    if (wait > 0) {
+      // Bring the account online before blocking so the dispatcher can target it.
+      await this.touchConnectorPresence(id, seenAt)
+      const next = await this.connector.pullNextWait(id, wait, signal)
+      if (signal?.aborted) return { task: null }
+      this.connectorSeen.set(id, Date.now())
+      if (next) {
+        await this.db.write(() => {
+          const current = this.registry.get(id)
+          if (current.connection !== 'online') {
+            this.journal.append({
+              ...eventBase(id),
+              kind: 'connection',
+              connection: 'online',
+              freshness: 'reconciled',
+            })
+          } else {
+            this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+          }
+          this.journal.append({
+            ...eventBase(id),
+            taskId: next.taskId,
+            kind: 'step',
+            step: `Connector 已领取任务（第 ${next.attempts} 次租约）`,
+          })
+        }, true)
+      } else {
+        const current = this.registry.get(id)
+        if (
+          current.connection === 'online' &&
+          (!current.syncedAt || Date.now() - Date.parse(current.syncedAt) >= 10_000)
+        ) {
+          await this.db.write(() => {
+            this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', now(), id)
+          }, true)
+        }
+      }
+      return { task: next }
+    }
     // pullNext starts an urgent lease transaction even when the outbox is empty.
     // A positive read still goes through its atomic lease/reclaim check.
     const available = this.db.one(
@@ -768,6 +841,174 @@ export class Fleet {
     if (a.connection !== 'online') this.dispatch.pump()
     return { task: next }
   }
+
+  async connectorHeartbeat(
+    id: string,
+    authHeader: string | undefined,
+    input: ConnectorHeartbeatRequest,
+  ): Promise<ConnectorHeartbeatResponse> {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    if (a.connection === 'auth_required' || !(await this.connector.verifyToken(id, authHeader)))
+      throw new Error('Connector 令牌无效')
+    this.connectorSeen.set(id, Date.now())
+    const result = await this.db.write(() => {
+      const at = now()
+      this.connector.recordMetaInTx(id, input.worker, at)
+      const current = this.registry.get(id)
+      let becameOnline = false
+      if (current.connection !== 'online') {
+        becameOnline = true
+        this.journal.append({
+          ...eventBase(id),
+          kind: 'connection',
+          connection: 'online',
+          freshness: 'reconciled',
+        })
+      } else {
+        this.db.run('UPDATE account_state SET syncedAt=? WHERE accountId=?', at, id)
+      }
+      let leaseExpiresAt: string | undefined
+      let taskId = input.taskId
+      if (input.taskId && input.leaseId) {
+        leaseExpiresAt = this.connector.renewLeaseInTx(id, input.taskId, input.leaseId, at)
+      } else if (!taskId) {
+        taskId = this.connector.activeTaskId(id)
+      }
+      const cancelRequested = taskId ? this.connector.isCancelRequested(taskId) : false
+      return { leaseExpiresAt, taskId, cancelRequested, becameOnline }
+    }, true)
+    if (result.becameOnline) this.dispatch.pump()
+    const delta = input.delta ?? ''
+    if (delta.length > 0) {
+      const taskId = result.taskId ?? input.taskId ?? ''
+      this.hub.delta({ ...eventBase(id), taskId, kind: 'delta', text: delta })
+    }
+    return {
+      ok: true,
+      accountId: id,
+      serverTime: now(),
+      ...(result.leaseExpiresAt ? { leaseExpiresAt: result.leaseExpiresAt } : {}),
+      cancelRequested: result.cancelRequested,
+      ...(result.taskId ? { taskId: result.taskId } : {}),
+    }
+  }
+
+  async connectorInfo(id: string): Promise<ConnectorAccountInfo> {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    return this.connector.accountInfo(id, await this.connector.hasToken(id))
+  }
+
+  async revokeConnectorToken(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    await this.connector.revokeToken(id)
+    this.connectorSeen.delete(id)
+    await this.db.write(() => {
+      this.journal.append({
+        ...eventBase(id),
+        kind: 'connection',
+        connection: 'auth_required',
+        freshness: 'stale',
+      })
+    }, true)
+    return { ok: true as const, accountId: id }
+  }
+
+  async cancelConnectorTask(id: string, taskId?: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    const target = await this.db.write(() => {
+      let target = taskId?.trim() || undefined
+      if (!target) target = this.connector.activeTaskId(id)
+      if (!target) throw new Error('当前没有可取消的活跃任务')
+      const task = this.db.one<{ id: string }>(
+        'SELECT id FROM tasks WHERE id=? AND accountId=?',
+        target,
+        id,
+      )
+      if (!task) throw new Error('任务不存在')
+      this.connector.markCancelRequestedInTx(id, target, now())
+      this.journal.append({
+        ...eventBase(id),
+        taskId: target,
+        kind: 'step',
+        step: '已请求取消 Connector 任务',
+      })
+      this.db.afterCommit(this.hub.snapshot)
+      this.db.afterCommit(this.hub.batches)
+      return target
+    }, true)
+    return { ok: true as const, accountId: id, taskId: target, cancelRequested: true as const }
+  }
+
+  async batchConnectorTokens(
+    input: ConnectorBatchTokensRequest,
+  ): Promise<ConnectorBatchTokensResponse> {
+    const all = this.registry.list()
+    const byId = new Map(all.map((a) => [a.accountId, a]))
+    const skipped: string[] = []
+    const candidates: Account[] = []
+    if (input.accountIds?.length) {
+      const seen = new Set<string>()
+      for (const id of input.accountIds) {
+        if (seen.has(id)) {
+          skipped.push(id)
+          continue
+        }
+        seen.add(id)
+        const account = byId.get(id)
+        if (!account || account.driver !== 'connector') {
+          skipped.push(id)
+          continue
+        }
+        candidates.push(account)
+      }
+    } else {
+      candidates.push(...all.filter((a) => a.driver === 'connector'))
+    }
+    const rotate = input.rotateExisting ?? false
+    const issued: ConnectorBatchTokensResponse['issued'] = []
+    for (const account of candidates) {
+      if (!rotate && (await this.connector.hasToken(account.accountId))) {
+        skipped.push(account.accountId)
+        continue
+      }
+      const token = await this.connector.issueToken(account.accountId)
+      issued.push({ accountId: account.accountId, name: account.name, token })
+    }
+    if (issued.length) {
+      await this.db.write(() => {
+        for (const item of issued) {
+          const current = this.registry.get(item.accountId)
+          if (current.connection !== 'unavailable' || current.freshness !== 'unknown') {
+            this.journal.append({
+              ...eventBase(item.accountId),
+              kind: 'connection',
+              connection: 'unavailable',
+              freshness: 'unknown',
+            })
+          }
+        }
+        this.db.afterCommit(this.hub.snapshot)
+      }, true)
+    }
+    return { issued, skipped }
+  }
+
+  async connectorAttachment(id: string, authHeader: string | undefined, uploadId: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')
+    if (a.connection === 'auth_required' || !(await this.connector.verifyToken(id, authHeader)))
+      throw new Error('Connector 令牌无效')
+    this.connectorSeen.set(id, Date.now())
+    if (!this.connector.uploadBelongsToAccount(id, uploadId))
+      throw new HttpError(403, '无权访问该附件')
+    const [item] = this.uploads.resolveMany([uploadId])
+    return item
+  }
+
   async connectorReport(id: string, authHeader: string | undefined, report: ConnectorReport) {
     const a = this.registry.get(id)
     if (a.driver !== 'connector') throw new Error('仅 Connector 驱动支持此操作')

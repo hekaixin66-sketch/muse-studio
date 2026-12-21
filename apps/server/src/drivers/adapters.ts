@@ -1,7 +1,10 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import type {
   Approval,
+  Artifact,
+  ConnectorAccountInfo,
   ConnectorReport,
+  ConnectorWorkerMeta,
   DispatchReceipt,
   DispatchRequest,
   DurableEvent,
@@ -9,6 +12,7 @@ import type {
   MuseEvent,
   SyncCursor,
   SyncResult,
+  UploadedAttachment,
 } from '@muse/shared'
 import type { Store } from '../db/store.js'
 import type { Vault } from '../vault/index.js'
@@ -19,11 +23,32 @@ function sha256(value: string) {
   return createHash('sha256').update(value).digest('hex')
 }
 
-export type LeasedTask = DispatchRequest & {
+export class HttpError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'HttpError'
+  }
+}
+
+export type LeasedAttachment = {
+  id: string
+  filename: string
+  mimeType: string
+  size: number
+  downloadPath: string
+}
+
+export type LeasedTask = Omit<DispatchRequest, 'attachments'> & {
   leaseId: string
   leaseExpiresAt: string
   attempts: number
+  attachments?: LeasedAttachment[]
 }
+
+export const CONNECTOR_ONLINE_MS = 45_000
 
 // A capability is enabled only after an authorized pilot has proved it.
 export class ProtocolDriver implements MuseDriver {
@@ -95,11 +120,25 @@ type OutboxRow = {
  * - Tokens are SHA-256 hashed in DPAPI Vault (cached in-process) and revoked on reauth/delete.
  */
 export class ConnectorDriver implements MuseDriver {
+  private waiters = new Map<string, Set<() => void>>()
   constructor(
     protected vault: Vault,
     private db?: Store,
     private leaseMs = 60_000,
-  ) {}
+  ) {
+    if (db) {
+      db.db.exec(`
+        CREATE TABLE IF NOT EXISTS connector_meta(
+          accountId TEXT PRIMARY KEY, hostname TEXT, platform TEXT, version TEXT, pid INTEGER,
+          lastSeenAt TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS connector_task_extras(
+          taskId TEXT PRIMARY KEY, accountId TEXT NOT NULL, attachmentsJson TEXT,
+          cancelRequested INTEGER NOT NULL DEFAULT 0, updatedAt TEXT NOT NULL
+        );
+      `)
+    }
+  }
 
   async *subscribe(_id: string, signal: AbortSignal): AsyncIterable<MuseEvent> {
     await new Promise<void>((resolve) => {
@@ -115,14 +154,14 @@ export class ConnectorDriver implements MuseDriver {
 
   capabilities() {
     return {
-      liveEvents: false,
+      liveEvents: true,
       threadedEvents: false,
       historyReconciliation: true,
       dedicatedConversations: false,
       remoteTaskIds: true,
       idempotentDispatch: true,
       approvalVisibility: true,
-      cancellation: false,
+      cancellation: true,
     }
   }
 
@@ -163,6 +202,7 @@ export class ConnectorDriver implements MuseDriver {
   async dispatch(request: DispatchRequest): Promise<DispatchReceipt> {
     const db = this.store()
     const ts = now()
+    const attachmentsJson = request.attachments?.length ? JSON.stringify(request.attachments) : null
     await db.write(() => {
       db.run(
         `INSERT OR IGNORE INTO connector_outbox
@@ -175,11 +215,76 @@ export class ConnectorDriver implements MuseDriver {
         ts,
         ts,
       )
+      db.run(
+        `INSERT INTO connector_task_extras(taskId,accountId,attachmentsJson,cancelRequested,updatedAt)
+         VALUES(?,?,?,0,?)
+         ON CONFLICT(taskId) DO UPDATE SET attachmentsJson=excluded.attachmentsJson, updatedAt=excluded.updatedAt`,
+        request.taskId,
+        request.accountId,
+        attachmentsJson,
+        ts,
+      )
     }, true)
+    // Wake any long-polling workers waiting on this account immediately after the outbox commit.
+    this.wakeWaiters(request.accountId)
     return {
       remoteTaskId: request.taskId,
       conversationId: 'connector',
       acceptedAt: ts,
+    }
+  }
+
+  private wakeWaiters(accountId: string) {
+    const set = this.waiters.get(accountId)
+    if (!set) return
+    this.waiters.delete(accountId)
+    for (const wake of [...set]) wake()
+  }
+
+  private registerWaiter(accountId: string) {
+    let resolve!: () => void
+    const promise = new Promise<void>((r) => {
+      resolve = r
+    })
+    let set = this.waiters.get(accountId)
+    if (!set) {
+      set = new Set()
+      this.waiters.set(accountId, set)
+    }
+    const wake = () => resolve()
+    set.add(wake)
+    const owner = set
+    return {
+      promise,
+      dispose: () => {
+        owner.delete(wake)
+        if (!owner.size && this.waiters.get(accountId) === owner) this.waiters.delete(accountId)
+      },
+    }
+  }
+
+  private attachmentsFor(taskId: string, accountId: string): LeasedAttachment[] | undefined {
+    const row = this.store().one<{ attachmentsJson: string | null }>(
+      'SELECT attachmentsJson FROM connector_task_extras WHERE taskId=?',
+      taskId,
+    )
+    if (!row?.attachmentsJson) return undefined
+    try {
+      const list = JSON.parse(row.attachmentsJson) as Array<Partial<UploadedAttachment>>
+      if (!Array.isArray(list)) return undefined
+      const attachments = list
+        .filter((item) => item && typeof item.id === 'string')
+        .map((item) => ({
+          id: item.id!,
+          filename: typeof item.filename === 'string' ? item.filename : 'attachment.bin',
+          mimeType:
+            typeof item.mimeType === 'string' ? item.mimeType : 'application/octet-stream',
+          size: typeof item.size === 'number' ? item.size : 0,
+          downloadPath: `/api/connector/${accountId}/attachments/${item.id}`,
+        }))
+      return attachments.length ? attachments : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -209,6 +314,7 @@ export class ConnectorDriver implements MuseDriver {
         ts,
         row.taskId,
       )
+      const attachments = this.attachmentsFor(row.taskId, accountId)
       return {
         accountId: row.accountId,
         taskId: row.taskId,
@@ -217,8 +323,77 @@ export class ConnectorDriver implements MuseDriver {
         leaseId,
         leaseExpiresAt: expiresAt,
         attempts: row.attempts + 1,
+        ...(attachments ? { attachments } : {}),
       }
     }, true)
+  }
+
+  /**
+   * Long-poll variant of pullNext: waits until a task is dispatched, the timeout expires,
+   * or the client disconnects (AbortSignal).
+   */
+  async pullNextWait(
+    accountId: string,
+    waitSec: number,
+    signal?: AbortSignal,
+  ): Promise<LeasedTask | null> {
+    const capped = Math.max(0, Math.min(25, Number.isFinite(waitSec) ? waitSec : 0))
+    if (capped <= 0) return this.pullNext(accountId)
+    const deadline = Date.now() + capped * 1000
+    while (true) {
+      if (signal?.aborted) return null
+      // Register the wake listener BEFORE polling so a dispatch cannot slip in between.
+      const waiter = this.registerWaiter(accountId)
+      let next: LeasedTask | null
+      try {
+        next = await this.pullNext(accountId)
+      } catch (error) {
+        waiter.dispose()
+        throw error
+      }
+      if (next) {
+        waiter.dispose()
+        return next
+      }
+      const left = deadline - Date.now()
+      if (left <= 0) {
+        waiter.dispose()
+        return null
+      }
+      const outcome = await new Promise<'wake' | 'timeout' | 'abort'>((resolve) => {
+        let settled = false
+        const settle = (value: 'wake' | 'timeout' | 'abort') => {
+          if (settled) return
+          settled = true
+          clearTimeout(timer)
+          signal?.removeEventListener('abort', onAbort)
+          resolve(value)
+        }
+        const timer = setTimeout(() => settle('timeout'), Math.min(left, 2000))
+        const onAbort = () => settle('abort')
+        if (signal?.aborted) return settle('abort')
+        signal?.addEventListener('abort', onAbort, { once: true })
+        waiter.promise.then(() => settle('wake'))
+      })
+      waiter.dispose()
+      if (outcome === 'abort') return null
+      if (outcome === 'timeout' && Date.now() >= deadline) return null
+    }
+  }
+
+  private assertLeaseInTx(accountId: string, taskId: string, leaseId: string, at: string) {
+    const db = this.store()
+    const row = db.one<{ leaseId: string | null; state: string; leaseExpiresAt: string | null }>(
+      'SELECT leaseId,state,leaseExpiresAt FROM connector_outbox WHERE taskId=? AND accountId=?',
+      taskId,
+      accountId,
+    )
+    if (!row || row.leaseId !== leaseId) throw new HttpError(409, 'Connector 租约无效或已被接管')
+    if (row.state === 'completed' || row.state === 'failed') return
+    if (!['leased', 'acknowledged'].includes(row.state))
+      throw new HttpError(409, 'Connector 租约无效或已被接管')
+    if (!row.leaseExpiresAt || Date.parse(row.leaseExpiresAt) <= Date.parse(at))
+      throw new HttpError(409, 'Connector 租约已过期')
   }
 
   /**
@@ -229,20 +404,22 @@ export class ConnectorDriver implements MuseDriver {
   recordReportInTx(accountId: string, report: ConnectorReport): DurableEvent[] {
     const db = this.store()
     const at = now()
+    if (report.leaseId) this.assertLeaseInTx(accountId, report.taskId, report.leaseId, at)
     const events: DurableEvent[] = []
-    const baseEventKey =
-      report.eventId ??
-      sha256(
-        JSON.stringify([
-          accountId,
-          report.taskId,
-          report.status,
-          report.step,
-          report.result ?? '',
-          report.approval?.id ?? report.approval?.action ?? '',
-          report.approval?.status ?? '',
-        ]),
-      ).slice(0, 32)
+    const artifactsDigest = report.artifacts?.length
+      ? sha256(JSON.stringify(report.artifacts.map((a) => [a.label, a.kind, a.value])))
+      : ''
+    const keyParts: unknown[] = [
+      accountId,
+      report.taskId,
+      report.status,
+      report.step,
+      report.result ?? '',
+      report.approval?.id ?? report.approval?.action ?? '',
+      report.approval?.status ?? '',
+    ]
+    if (artifactsDigest) keyParts.push(artifactsDigest)
+    const baseEventKey = report.eventId ?? sha256(JSON.stringify(keyParts)).slice(0, 32)
 
     if (report.approval) {
       const approvalId =
@@ -278,6 +455,38 @@ export class ConnectorDriver implements MuseDriver {
       ...(report.result !== undefined ? { result: report.result } : {}),
     })
 
+    if (report.artifacts?.length) {
+      report.artifacts.forEach((item, index) => {
+        const artifact: Artifact = {
+          id:
+            'ca_' +
+            sha256(
+              `${accountId}:${report.taskId}:${index}:${item.kind}:${item.label}:${item.value}`,
+            ).slice(0, 24),
+          taskId: report.taskId,
+          name: item.label,
+          path: item.value,
+          checksum: sha256(item.value),
+        }
+        db.run(
+          'INSERT OR IGNORE INTO artifacts VALUES(?,?,?,?,?)',
+          artifact.id,
+          artifact.taskId,
+          artifact.name,
+          artifact.path,
+          artifact.checksum,
+        )
+        events.push({
+          id: `cev_art_${baseEventKey}_${index}`,
+          accountId,
+          taskId: report.taskId,
+          at,
+          kind: 'artifact',
+          artifact,
+        })
+      })
+    }
+
     const nextOutboxState =
       report.status === 'completed' || report.status === 'failed' ? report.status : 'acknowledged'
     db.run(
@@ -287,6 +496,14 @@ export class ConnectorDriver implements MuseDriver {
       report.taskId,
       accountId,
     )
+    if (nextOutboxState === 'completed' || nextOutboxState === 'failed') {
+      db.run(
+        'UPDATE connector_task_extras SET cancelRequested=0, updatedAt=? WHERE taskId=? AND accountId=?',
+        at,
+        report.taskId,
+        accountId,
+      )
+    }
 
     for (const ev of events) {
       db.run(
@@ -296,6 +513,164 @@ export class ConnectorDriver implements MuseDriver {
       )
     }
     return events
+  }
+
+  recordMetaInTx(accountId: string, worker: ConnectorWorkerMeta | undefined, at: string) {
+    const db = this.store()
+    db.run(
+      `INSERT INTO connector_meta(accountId,hostname,platform,version,pid,lastSeenAt)
+       VALUES(?,?,?,?,?,?)
+       ON CONFLICT(accountId) DO UPDATE SET
+         hostname=COALESCE(excluded.hostname, connector_meta.hostname),
+         platform=COALESCE(excluded.platform, connector_meta.platform),
+         version=COALESCE(excluded.version, connector_meta.version),
+         pid=COALESCE(excluded.pid, connector_meta.pid),
+         lastSeenAt=excluded.lastSeenAt`,
+      accountId,
+      worker?.hostname ?? null,
+      worker?.platform ?? null,
+      worker?.version ?? null,
+      worker?.pid ?? null,
+      at,
+    )
+  }
+
+  renewLeaseInTx(accountId: string, taskId: string, leaseId: string, at: string): string {
+    const db = this.store()
+    this.assertLeaseInTx(accountId, taskId, leaseId, at)
+    const row = db.one<{ state: string }>(
+      'SELECT state FROM connector_outbox WHERE taskId=? AND accountId=?',
+      taskId,
+      accountId,
+    )
+    if (!row || !['leased', 'acknowledged'].includes(row.state))
+      throw new HttpError(409, 'Connector 租约无效或已被接管')
+    const expiresAt = new Date(Date.parse(at) + this.leaseMs).toISOString()
+    db.run(
+      'UPDATE connector_outbox SET leaseExpiresAt=?, updatedAt=? WHERE taskId=? AND accountId=? AND leaseId=?',
+      expiresAt,
+      at,
+      taskId,
+      accountId,
+      leaseId,
+    )
+    return expiresAt
+  }
+
+  activeTaskId(accountId: string): string | undefined {
+    return this.store().one<{ taskId: string }>(
+      `SELECT taskId FROM connector_outbox
+       WHERE accountId=? AND state IN ('leased','acknowledged') AND leaseId IS NOT NULL
+       ORDER BY updatedAt DESC, rowid DESC LIMIT 1`,
+      accountId,
+    )?.taskId
+  }
+
+  isCancelRequested(taskId: string): boolean {
+    const row = this.store().one<{ cancelRequested: number }>(
+      'SELECT cancelRequested FROM connector_task_extras WHERE taskId=?',
+      taskId,
+    )
+    return Boolean(row?.cancelRequested)
+  }
+
+  markCancelRequestedInTx(accountId: string, taskId: string, at: string) {
+    this.store().run(
+      `INSERT INTO connector_task_extras(taskId,accountId,attachmentsJson,cancelRequested,updatedAt)
+       VALUES(?,?,NULL,1,?)
+       ON CONFLICT(taskId) DO UPDATE SET cancelRequested=1, updatedAt=excluded.updatedAt`,
+      taskId,
+      accountId,
+      at,
+    )
+  }
+
+  uploadBelongsToAccount(accountId: string, uploadId: string): boolean {
+    const rows = this.store().all<{ attachmentsJson: string | null }>(
+      'SELECT attachmentsJson FROM connector_task_extras WHERE accountId=? AND attachmentsJson IS NOT NULL',
+      accountId,
+    )
+    for (const row of rows) {
+      try {
+        const list = JSON.parse(row.attachmentsJson!) as Array<{ id?: unknown }>
+        if (Array.isArray(list) && list.some((item) => item && item.id === uploadId)) return true
+      } catch {
+        // Ignore corrupt extras rows and keep checking the rest.
+      }
+    }
+    return false
+  }
+
+  accountInfo(accountId: string, hasToken: boolean): ConnectorAccountInfo {
+    const db = this.store()
+    const meta = db.one<{
+      hostname: string | null
+      platform: string | null
+      version: string | null
+      pid: number | null
+      lastSeenAt: string
+    }>('SELECT * FROM connector_meta WHERE accountId=?', accountId)
+    const queue: ConnectorAccountInfo['queue'] = {
+      available: 0,
+      leased: 0,
+      acknowledged: 0,
+      completed: 0,
+      failed: 0,
+    }
+    for (const row of db.all<{ state: string; n: number }>(
+      'SELECT state, COUNT(*) n FROM connector_outbox WHERE accountId=? GROUP BY state',
+      accountId,
+    )) {
+      if (Object.prototype.hasOwnProperty.call(queue, row.state)) {
+        queue[row.state as keyof ConnectorAccountInfo['queue']] = row.n
+      }
+    }
+    const worker = meta
+      ? {
+          ...(meta.hostname != null ? { hostname: meta.hostname } : {}),
+          ...(meta.platform != null ? { platform: meta.platform } : {}),
+          ...(meta.version != null ? { version: meta.version } : {}),
+          ...(meta.pid != null ? { pid: meta.pid } : {}),
+          lastSeenAt: meta.lastSeenAt,
+          online: Date.now() - Date.parse(meta.lastSeenAt) <= CONNECTOR_ONLINE_MS,
+        }
+      : undefined
+    const lease = db.one<{
+      taskId: string
+      leaseId: string
+      leaseExpiresAt: string
+      attempts: number
+      instruction: string
+      updatedAt: string
+    }>(
+      `SELECT taskId,leaseId,leaseExpiresAt,attempts,instruction,updatedAt FROM connector_outbox
+       WHERE accountId=? AND state IN ('leased','acknowledged')
+         AND leaseId IS NOT NULL AND leaseExpiresAt IS NOT NULL
+       ORDER BY updatedAt DESC, rowid DESC LIMIT 1`,
+      accountId,
+    )
+    const activeLease = lease
+      ? {
+          taskId: lease.taskId,
+          leaseId: lease.leaseId,
+          leaseExpiresAt: lease.leaseExpiresAt,
+          attempts: lease.attempts,
+          cancelRequested: this.isCancelRequested(lease.taskId),
+          instruction: lease.instruction,
+          updatedAt: lease.updatedAt,
+        }
+      : undefined
+    return {
+      accountId,
+      hasToken,
+      ...(worker ? { worker } : {}),
+      queue,
+      ...(activeLease ? { activeLease } : {}),
+    }
+  }
+
+  wakeAll() {
+    for (const accountId of [...this.waiters.keys()]) this.wakeWaiters(accountId)
   }
 
   async reconcile(accountId: string, cursor?: SyncCursor): Promise<SyncResult> {

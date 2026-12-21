@@ -8,6 +8,9 @@ import {
   ChatRequest,
   ClashSubscriptionParseRequest,
   ConfirmBatch,
+  ConnectorBatchTokensRequest,
+  ConnectorHeartbeatRequest,
+  ConnectorPullQuery,
   ConnectorReport,
   CreateAccount,
   CreateAgentSession,
@@ -41,6 +44,7 @@ import { Fleet, type Options } from '../core/fleet.js'
 import { UploadError } from '../core/uploads.js'
 import { Master } from '../agent/master.js'
 import { BridgeError } from '../drivers/muse/bridge.js'
+import { HttpError } from '../drivers/adapters.js'
 import { parseClashSubscription } from '../drivers/muse/proxy.js'
 import { VaultError } from '../vault/index.js'
 
@@ -55,6 +59,11 @@ function decodeHeader(value: string | string[] | undefined) {
 }
 
 const key = z.object({ id: z.string().min(1).max(128) })
+const attachmentParams = z.object({
+  id: z.string().min(1).max(128),
+  uploadId: z.string().min(1).max(128),
+})
+const cancelConnectorBody = z.object({ taskId: z.string().trim().min(1).max(128).optional() })
 const query = z.object({ date: day.optional() })
 const notFoundErrors = new Set([
   '账号不存在',
@@ -94,6 +103,7 @@ const safeErrors = new Set([
   '仅 Connector 驱动支持此操作',
   '仅 Protocol 驱动支持此操作',
   '请先签发新的 Connector 令牌并完成客户端握手',
+  '当前没有可取消的活跃任务',
   '分片模式至少需要 1 个分片项',
   'Connector 令牌无效',
   '适配器未验证，需先完成授权试点',
@@ -161,6 +171,7 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     const statusCode = (error as { statusCode?: number }).statusCode
     const code = (error as { code?: string }).code
     if (error instanceof UploadError) return reply.code(error.status).send({ error: message })
+    if (error instanceof HttpError) return reply.code(error.status).send({ error: message })
     if (message === 'Connector 令牌无效' || message === '分发 API Key 无效或未启用') {
       return reply.code(401).send({ error: message })
     }
@@ -201,7 +212,10 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     }
     if (req.url.startsWith('/api/')) {
       reply.header('Cache-Control', 'no-store')
-      const allowEmptyPost = /^\/api\/connector\/[^/]+\/pull-task(?:\?|$)/.test(req.url)
+      const allowEmptyPost =
+        /^\/api\/connector\/[^/]+\/(?:pull-task|heartbeat)(?:\?|$)/.test(req.url) ||
+        /^\/api\/connector\/batch-tokens(?:\?|$)/.test(req.url) ||
+        /^\/api\/accounts\/[^/]+\/connector\/cancel(?:\?|$)/.test(req.url)
       const binaryUpload =
         req.method === 'POST' &&
         req.routeOptions.url === '/api/uploads' &&
@@ -287,6 +301,20 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
   app.post('/api/accounts/:id/connector-token', (req) =>
     fleet.issueConnectorToken(key.parse(req.params).id),
   )
+  app.delete('/api/accounts/:id/connector-token', (req) =>
+    fleet.revokeConnectorToken(key.parse(req.params).id),
+  )
+  app.get('/api/accounts/:id/connector/info', (req) =>
+    fleet.connectorInfo(key.parse(req.params).id),
+  )
+  app.post('/api/accounts/:id/connector/cancel', (req) => {
+    const id = key.parse(req.params).id
+    const body = cancelConnectorBody.parse(req.body ?? {})
+    return fleet.cancelConnectorTask(id, body.taskId)
+  })
+  app.post('/api/connector/batch-tokens', (req) =>
+    fleet.batchConnectorTokens(ConnectorBatchTokensRequest.parse(req.body ?? {})),
+  )
   app.get('/api/accounts/:id/protocol', (req) => fleet.protocolInfo(key.parse(req.params).id))
   app.post('/api/accounts/:id/protocol/cookie', { bodyLimit: 128 * 1024 }, (req) =>
     fleet.importMuseCookie(key.parse(req.params).id, ImportMuseCookie.parse(req.body)),
@@ -369,9 +397,39 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     reply.type(mime)
     return reply.send(buffer)
   })
-  app.post('/api/connector/:id/pull-task', (req) =>
-    fleet.connectorPull(key.parse(req.params).id, req.headers.authorization),
+  app.post('/api/connector/:id/pull-task', async (req) => {
+    const id = key.parse(req.params).id
+    const { waitSec } = ConnectorPullQuery.parse(req.query ?? {})
+    const controller = new AbortController()
+    const onClose = () => controller.abort()
+    req.raw.once('close', onClose)
+    try {
+      return await fleet.connectorPull(id, req.headers.authorization, waitSec, controller.signal)
+    } finally {
+      req.raw.off('close', onClose)
+    }
+  })
+  app.post('/api/connector/:id/heartbeat', { bodyLimit: 512 * 1024 }, (req) =>
+    fleet.connectorHeartbeat(
+      key.parse(req.params).id,
+      req.headers.authorization,
+      ConnectorHeartbeatRequest.parse(req.body ?? {}),
+    ),
   )
+  app.get('/api/connector/:id/attachments/:uploadId', async (req, reply) => {
+    const params = attachmentParams.parse(req.params)
+    const item = await fleet.connectorAttachment(
+      params.id,
+      req.headers.authorization,
+      params.uploadId,
+    )
+    reply.header('X-Content-Type-Options', 'nosniff')
+    reply.header('Content-Security-Policy', "sandbox; default-src 'none'")
+    reply.header('Content-Disposition', 'attachment')
+    reply.header('Content-Length', item.size)
+    reply.type(item.mimeType)
+    return reply.send(createReadStream(item.localPath))
+  })
   app.post('/api/connector/:id/report', { bodyLimit: 512 * 1024 }, (req) =>
     fleet.connectorReport(
       key.parse(req.params).id,

@@ -497,6 +497,12 @@ export const UpdateSchedule = z.object({
   enabled: z.boolean().optional(),
 })
 export type UpdateSchedule = z.infer<typeof UpdateSchedule>
+export const ConnectorArtifact = z.object({
+  label: z.string().min(1).max(200),
+  kind: z.enum(['text', 'file', 'url']),
+  value: z.string().max(4000),
+})
+export type ConnectorArtifact = z.infer<typeof ConnectorArtifact>
 export const ConnectorReport = z.object({
   eventId: z.string().trim().min(1).max(128).optional(),
   leaseId: z.string().trim().min(1).max(128).optional(),
@@ -512,6 +518,7 @@ export const ConnectorReport = z.object({
       status: z.enum(['pending', 'approved', 'rejected']).default('pending'),
     })
     .optional(),
+  artifacts: z.array(ConnectorArtifact).max(20).optional(),
 })
 export type ConnectorReport = z.infer<typeof ConnectorReport>
 export const ConnectorTokenResponse = z.object({
@@ -521,6 +528,83 @@ export const ConnectorTokenResponse = z.object({
   reportUrl: z.string(),
 })
 export type ConnectorTokenResponse = z.infer<typeof ConnectorTokenResponse>
+
+export const ConnectorWorkerMeta = z.object({
+  hostname: z.string().max(255).optional(),
+  platform: z.string().max(64).optional(),
+  version: z.string().max(64).optional(),
+  pid: z.number().int().nonnegative().optional(),
+})
+export type ConnectorWorkerMeta = z.infer<typeof ConnectorWorkerMeta>
+
+export const ConnectorHeartbeatRequest = z.object({
+  taskId: id.optional(),
+  leaseId: z.string().trim().min(1).max(128).optional(),
+  step: z.string().max(500).optional(),
+  delta: z.string().max(200000).optional(),
+  worker: ConnectorWorkerMeta.optional(),
+})
+export type ConnectorHeartbeatRequest = z.infer<typeof ConnectorHeartbeatRequest>
+
+export const ConnectorHeartbeatResponse = z.object({
+  ok: z.literal(true),
+  accountId: id,
+  serverTime: stamp,
+  leaseExpiresAt: stamp.optional(),
+  cancelRequested: z.boolean(),
+  taskId: id.optional(),
+})
+export type ConnectorHeartbeatResponse = z.infer<typeof ConnectorHeartbeatResponse>
+
+export const ConnectorPullQuery = z.object({
+  waitSec: z.preprocess((value) => {
+    if (value === undefined || value === null || value === '') return 0
+    if (typeof value === 'string') return Number(value)
+    return value
+  }, z.number().int().min(0).max(25)),
+})
+export type ConnectorPullQuery = z.infer<typeof ConnectorPullQuery>
+
+export const ConnectorQueueInfo = z.object({
+  available: count,
+  leased: count,
+  acknowledged: count,
+  completed: count,
+  failed: count,
+})
+export type ConnectorQueueInfo = z.infer<typeof ConnectorQueueInfo>
+
+export const ConnectorActiveLease = z.object({
+  taskId: id,
+  leaseId: z.string(),
+  leaseExpiresAt: stamp,
+  attempts: count,
+  cancelRequested: z.boolean(),
+  instruction: z.string(),
+  updatedAt: stamp,
+})
+export type ConnectorActiveLease = z.infer<typeof ConnectorActiveLease>
+
+export const ConnectorAccountInfo = z.object({
+  accountId: id,
+  hasToken: z.boolean(),
+  worker: ConnectorWorkerMeta.extend({ lastSeenAt: stamp, online: z.boolean() }).optional(),
+  queue: ConnectorQueueInfo,
+  activeLease: ConnectorActiveLease.optional(),
+})
+export type ConnectorAccountInfo = z.infer<typeof ConnectorAccountInfo>
+
+export const ConnectorBatchTokensRequest = z.object({
+  accountIds: z.array(id).max(500).optional(),
+  rotateExisting: z.boolean().optional(),
+})
+export type ConnectorBatchTokensRequest = z.infer<typeof ConnectorBatchTokensRequest>
+
+export const ConnectorBatchTokensResponse = z.object({
+  issued: z.array(z.object({ accountId: id, name: z.string(), token: z.string() })),
+  skipped: z.array(id),
+})
+export type ConnectorBatchTokensResponse = z.infer<typeof ConnectorBatchTokensResponse>
 
 export const ProxyMode = z.enum(['direct', 'clash', 'static'])
 export type ProxyMode = z.infer<typeof ProxyMode>

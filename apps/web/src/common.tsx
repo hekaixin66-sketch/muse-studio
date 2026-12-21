@@ -27,12 +27,13 @@ export const client = new QueryClient({
 })
 
 export async function api<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
-  const res = await fetch(
-    '/api/' + path,
+  const init: RequestInit =
     body === undefined
-      ? {}
-      : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) },
-  )
+      ? method === 'POST'
+        ? {}
+        : { method }
+      : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }
+  const res = await fetch('/api/' + path, init)
   if (!res.ok) throw new Error((await res.json().catch(() => null))?.error ?? '无法连接本机服务')
   return res.json()
 }

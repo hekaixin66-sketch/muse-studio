@@ -1030,12 +1030,254 @@ export const DispatchSubmitResponse = z.object({
   statusUrl: z.string(),
 })
 export type DispatchSubmitResponse = z.infer<typeof DispatchSubmitResponse>
+/* ---------------------------------------------------------------------------- *
+ * Phase H — Multi-Muse Squad Group Chat ("拉群干活") & Native Muse Network peers
+ * ---------------------------------------------------------------------------- */
+
+export const GroupMode = z.enum(['broadcast', 'relay'])
+export type GroupMode = z.infer<typeof GroupMode>
+
+export const GroupMemberStatus = z.enum(['idle', 'thinking', 'done', 'error'])
+export type GroupMemberStatus = z.infer<typeof GroupMemberStatus>
+
+export const GroupMember = z.object({
+  accountId: id,
+  accountName: z.string(),
+  driver: DriverKind,
+  role: z.string(),
+  orderIndex: z.number().int().nonnegative(),
+  remoteSessionId: z.string().nullable().optional(),
+  museId: z.string().nullable().optional(),
+  status: GroupMemberStatus.optional(),
+})
+export type GroupMember = z.infer<typeof GroupMember>
+
+export const MuseGroup = z.object({
+  id,
+  name: z.string(),
+  description: z.string(),
+  driver: DriverKind,
+  mode: GroupMode,
+  maxRounds: z.number().int().min(1).max(3),
+  activeRunId: z.string().nullable(),
+  members: z.array(GroupMember),
+  messageCount: count,
+  lastMessageAt: stamp.nullable(),
+  createdAt: stamp,
+  updatedAt: stamp,
+})
+export type MuseGroup = z.infer<typeof MuseGroup>
+
+export const GroupMessage = z.object({
+  id,
+  groupId: id,
+  seq: z.number().int().nonnegative(),
+  senderType: z.enum(['user', 'muse', 'system']),
+  senderAccountId: z.string().nullable(),
+  senderName: z.string(),
+  senderRole: z.string().nullable(),
+  content: z.string(),
+  mentions: z.array(z.string()),
+  round: z.number().int().nonnegative(),
+  runId: z.string().nullable(),
+  attachments: z.array(UploadedAttachment).optional(),
+  status: z.enum(['completed', 'pending', 'failed']),
+  latencyMs: z.number().nullable().optional(),
+  createdAt: stamp,
+})
+export type GroupMessage = z.infer<typeof GroupMessage>
+
+export const GroupMemberInput = z.object({
+  accountId: id,
+  role: z.string().trim().max(40).optional(),
+})
+export type GroupMemberInput = z.infer<typeof GroupMemberInput>
+
+export const CreateMuseGroupRequest = z.object({
+  name: z.string().trim().min(1).max(60),
+  description: z.string().trim().max(240).optional(),
+  mode: GroupMode.optional(),
+  maxRounds: z.number().int().min(1).max(3).optional(),
+  members: z.array(GroupMemberInput).min(2).max(12),
+})
+export type CreateMuseGroupRequest = z.infer<typeof CreateMuseGroupRequest>
+
+export const UpdateMuseGroupRequest = z.object({
+  name: z.string().trim().min(1).max(60).optional(),
+  description: z.string().trim().max(240).optional(),
+  mode: GroupMode.optional(),
+  maxRounds: z.number().int().min(1).max(3).optional(),
+  members: z.array(GroupMemberInput).min(2).max(12).optional(),
+})
+export type UpdateMuseGroupRequest = z.infer<typeof UpdateMuseGroupRequest>
+
+export const SendGroupMessageRequest = z
+  .object({
+    content: z.string().trim().max(8000).default(''),
+    mentions: z.array(z.string().trim().min(1).max(128)).max(12).optional(),
+    mode: z.enum(['auto', 'broadcast', 'relay']).optional(),
+    rounds: z.number().int().min(1).max(3).optional(),
+    attachmentIds: z.array(id).max(6).optional(),
+  })
+  .refine((v) => v.content.length > 0 || (v.attachmentIds?.length ?? 0) > 0, {
+    message: '请输入群聊消息内容或至少添加一个附件',
+  })
+export type SendGroupMessageRequest = z.infer<typeof SendGroupMessageRequest>
+
+/* Native Muse Network (Trusted Network `peers.*`) */
+
+export const PeerNetworkStatus = z.object({
+  accountId: id,
+  museId: z.string().nullable(),
+  supported: z.boolean(),
+  availability: z.string(),
+  features: z.array(z.string()),
+  peerCount: count,
+  inboxCount: count,
+  requestCount: count,
+  syncedAt: stamp.nullable().optional(),
+})
+export type PeerNetworkStatus = z.infer<typeof PeerNetworkStatus>
+
+export const PeerSummary = z.object({
+  museId: z.string().min(1),
+  displayName: z.string(),
+  connectionId: z.string().optional(),
+  state: z.string().optional(),
+  updatedAt: z.string().optional(),
+  raw: z.unknown().optional(),
+})
+export type PeerSummary = z.infer<typeof PeerSummary>
+
+export const PeerInvite = z.object({
+  inviteId: z.string().min(1),
+  link: z.string().nullable().optional(),
+  status: z.string().optional(),
+  targetName: z.string().optional(),
+  createdAt: z.string().optional(),
+  expiresAt: z.string().optional(),
+  raw: z.unknown().optional(),
+})
+export type PeerInvite = z.infer<typeof PeerInvite>
+
+export const PeerInboxItem = z.object({
+  deliveryId: z.string().min(1),
+  fromMuseId: z.string().optional(),
+  fromName: z.string().optional(),
+  inviteId: z.string().optional(),
+  message: z.string().optional(),
+  createdAt: z.string().optional(),
+  raw: z.unknown().optional(),
+})
+export type PeerInboxItem = z.infer<typeof PeerInboxItem>
+
+export const PeerRequestItem = z.object({
+  relationshipGenerationId: z.string().min(1),
+  peerMuseId: z.string().optional(),
+  peerName: z.string().optional(),
+  status: z.string().optional(),
+  sasCode: z.string().nullable().optional(),
+  createdAt: z.string().optional(),
+  raw: z.unknown().optional(),
+})
+export type PeerRequestItem = z.infer<typeof PeerRequestItem>
+
+export const PeerActivityItem = z.object({
+  activityId: z.string().min(1),
+  peerMuseId: z.string().optional(),
+  peerName: z.string().optional(),
+  summary: z.string().optional(),
+  kind: z.string().optional(),
+  createdAt: z.string().optional(),
+  raw: z.unknown().optional(),
+})
+export type PeerActivityItem = z.infer<typeof PeerActivityItem>
+
+export const PeerAccountOverview = z.object({
+  status: PeerNetworkStatus,
+  peers: z.array(PeerSummary),
+  invites: z.array(PeerInvite),
+  inbox: z.array(PeerInboxItem),
+  requests: z.array(PeerRequestItem),
+  activity: z.array(PeerActivityItem),
+})
+export type PeerAccountOverview = z.infer<typeof PeerAccountOverview>
+
+export const PeerCreateInviteRequest = z.object({
+  note: z.string().trim().max(500).optional(),
+})
+export type PeerCreateInviteRequest = z.infer<typeof PeerCreateInviteRequest>
+
+export const PeerAcceptInviteRequest = z.object({
+  inviteLink: z.string().trim().max(2048).optional(),
+  inviteId: z.string().trim().max(256).optional(),
+  token: z.string().trim().max(2048).optional(),
+})
+export type PeerAcceptInviteRequest = z.infer<typeof PeerAcceptInviteRequest>
+
+export const PeerDisconnectRequest = z.object({
+  museId: z.string().trim().max(256).optional(),
+  connectionId: z.string().trim().max(256).optional(),
+  relationshipGenerationId: z.string().trim().max(256).optional(),
+  relationshipRevision: z.union([z.string(), z.number()]).optional(),
+  relationshipStartedAtMs: z.number().optional(),
+  requestExpiresAtMs: z.number().optional(),
+})
+export type PeerDisconnectRequest = z.infer<typeof PeerDisconnectRequest>
+
+export const PeerAutoMeshRequest = z.object({
+  accountIds: z.array(id).min(2).max(20),
+})
+export type PeerAutoMeshRequest = z.infer<typeof PeerAutoMeshRequest>
+
+export const PeerAutoMeshPairStatus = z.enum([
+  'already_connected',
+  'connected',
+  'pending_confirmation',
+  'pending_accept',
+  'failed',
+])
+export type PeerAutoMeshPairStatus = z.infer<typeof PeerAutoMeshPairStatus>
+
+export const PeerAutoMeshPairResult = z.object({
+  accountAId: id,
+  accountAName: z.string(),
+  museAId: z.string().nullable(),
+  accountBId: id,
+  accountBName: z.string(),
+  museBId: z.string().nullable(),
+  status: PeerAutoMeshPairStatus,
+  inviteId: z.string().nullable().optional(),
+  inviteLink: z.string().nullable().optional(),
+  inviteToken: z.string().nullable().optional(),
+  sasCode: z.string().nullable().optional(),
+  message: z.string(),
+})
+export type PeerAutoMeshPairResult = z.infer<typeof PeerAutoMeshPairResult>
+
+export const PeerAutoMeshResponse = z.object({
+  ok: z.boolean(),
+  totalPairs: z.number().int().nonnegative(),
+  connected: z.number().int().nonnegative(),
+  pending: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  pairs: z.array(PeerAutoMeshPairResult),
+  generatedAt: stamp,
+})
+export type PeerAutoMeshResponse = z.infer<typeof PeerAutoMeshResponse>
+
 export const SSEEvent = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('protocol_chat'),
     accountId: z.string(),
     sessionId: z.string(),
     maxSeq: z.number().int(),
+    updatedAt: stamp,
+  }),
+  z.object({
+    type: z.literal('group_update'),
+    groupId: id,
+    kind: z.enum(['message', 'status', 'deleted']),
     updatedAt: stamp,
   }),
   z.object({ type: z.literal('snapshot'), accounts: z.array(Account) }),

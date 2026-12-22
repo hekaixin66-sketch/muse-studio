@@ -2,6 +2,15 @@ import type {
   ConnectorAccountInfo,
   ConnectorBatchTokensRequest,
   ConnectorBatchTokensResponse,
+  CreateMuseGroupRequest,
+  GroupMessage,
+  MuseGroup,
+  PeerAcceptInviteRequest,
+  PeerAccountOverview,
+  PeerAutoMeshResponse,
+  PeerCreateInviteRequest,
+  PeerDisconnectRequest,
+  PeerInvite,
   ProtocolChatBootstrap,
   ProtocolChatEvent,
   ProtocolChatHistory,
@@ -13,6 +22,8 @@ import type {
   ProtocolConnectorReconnectRequest,
   ProtocolCustomConnectorRegisterRequest,
   ProtocolSession,
+  SendGroupMessageRequest,
+  UpdateMuseGroupRequest,
 } from '@muse/shared'
 import { api, client } from './common'
 
@@ -382,4 +393,102 @@ export function protocolDeleteCustomConnector(accountId: string, connectorId: st
     undefined,
     'DELETE',
   )
+}
+
+/* ---------------------------------------------------------------------------- *
+ * Phase H — Multi-Muse Squad Group Chat ("拉群干活")
+ * ---------------------------------------------------------------------------- */
+
+export function listGroups() {
+  return api<MuseGroup[]>('groups')
+}
+
+export function createGroup(input: CreateMuseGroupRequest) {
+  return api<MuseGroup>('groups', input)
+}
+
+export function getGroup(id: string) {
+  return api<MuseGroup>(`groups/${encodeURIComponent(id)}`)
+}
+
+export function updateGroup(id: string, patch: UpdateMuseGroupRequest) {
+  return api<MuseGroup>(`groups/${encodeURIComponent(id)}`, patch, 'PATCH')
+}
+
+export function deleteGroup(id: string) {
+  return api<{ ok: true; groupId: string }>(`groups/${encodeURIComponent(id)}`, undefined, 'DELETE')
+}
+
+export function listGroupMessages(id: string, limit?: number) {
+  const qs = limit ? `?limit=${encodeURIComponent(String(limit))}` : ''
+  return api<GroupMessage[]>(`groups/${encodeURIComponent(id)}/messages${qs}`)
+}
+
+export function sendGroupMessage(id: string, input: SendGroupMessageRequest) {
+  return api<{ ok: true; groupId: string; runId: string; userMessage: GroupMessage }>(
+    `groups/${encodeURIComponent(id)}/messages`,
+    input,
+  )
+}
+
+export function abortGroupRun(id: string) {
+  return api<{ ok: true; groupId: string; aborted: boolean }>(
+    `groups/${encodeURIComponent(id)}/abort`,
+    undefined,
+  )
+}
+
+export function groupExportUrl(id: string) {
+  return `/api/groups/${encodeURIComponent(id)}/export`
+}
+
+/* ---------------------------------------------------------------------------- *
+ * Phase H — Native Muse Network (`peers.*`) & fleet Auto-Mesh
+ * ---------------------------------------------------------------------------- */
+
+export function protocolPeersOverview(accountId: string) {
+  return api<PeerAccountOverview>(`accounts/${encodeURIComponent(accountId)}/protocol/peers`)
+}
+
+export function protocolCreatePeerInvite(accountId: string, input: PeerCreateInviteRequest = {}) {
+  return api<PeerInvite>(`accounts/${encodeURIComponent(accountId)}/protocol/peers/invite`, input)
+}
+
+export function protocolAcceptPeerInvite(accountId: string, input: PeerAcceptInviteRequest) {
+  return api<{ ok: boolean; raw?: unknown }>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/peers/accept-invite`,
+    input,
+  )
+}
+
+export function protocolAcceptPeerInbox(accountId: string, deliveryId: string) {
+  return api<{ ok: boolean; raw?: unknown }>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/peers/inbox/${encodeURIComponent(deliveryId)}/accept`,
+    {},
+  )
+}
+
+export function protocolDeclinePeerInbox(accountId: string, deliveryId: string) {
+  return api<{ ok: boolean; raw?: unknown }>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/peers/inbox/${encodeURIComponent(deliveryId)}/decline`,
+    {},
+  )
+}
+
+export function protocolConfirmPeerRequest(accountId: string, relationshipGenerationId: string) {
+  return api<{ ok: boolean; sasCode?: string | null; raw?: unknown }>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/peers/requests/${encodeURIComponent(relationshipGenerationId)}/confirm`,
+    {},
+  )
+}
+
+export function protocolDisconnectPeer(accountId: string, input: PeerDisconnectRequest) {
+  return api<{ ok: boolean; raw?: unknown }>(
+    `accounts/${encodeURIComponent(accountId)}/protocol/peers/disconnect`,
+    input,
+  )
+}
+
+export function autoMeshPeers(accountIds: string[]) {
+  return api<PeerAutoMeshResponse>('protocol/peers/auto-mesh', { accountIds })
 }

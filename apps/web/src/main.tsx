@@ -32,6 +32,7 @@ import { AccountDrawer, Wall } from './now'
 import { Approvals, Batches, Today } from './views'
 import { AssistantDock, CommandPalette, NewAccount, NewBatch, Preferences } from './panels'
 import { PromptSkillHub } from './promptHub'
+import { Network } from './network'
 import './style.css'
 
 const pages = [
@@ -39,6 +40,7 @@ const pages = [
   { label: '舰队墙', icon: 'lucide:layout-grid' },
   { label: '批次任务', icon: 'lucide:kanban' },
   { label: '今日复盘', icon: 'lucide:calendar-days' },
+  { label: '群聊互联', icon: 'lucide:network' },
   { label: '审批箱', icon: 'lucide:shield-check' },
 ]
 
@@ -121,6 +123,17 @@ function App() {
         }
         return
       }
+      if (event.type === 'group_update') {
+        // Multi-Muse group chat & collaborative run progress:
+        // refresh the group roster and that group's message stream immediately.
+        void client.invalidateQueries({ queryKey: ['groups'] })
+        if (event.kind === 'deleted') {
+          client.removeQueries({ queryKey: ['group-messages', event.groupId] })
+        } else {
+          void client.invalidateQueries({ queryKey: ['group-messages', event.groupId] })
+        }
+        return
+      }
       if (event.type === 'snapshot') client.setQueryData(['accounts'], event.accounts)
       if (event.type === 'stream') setStreams((s) => ({ ...s, [event.accountId]: event }))
       if (event.type === 'refresh')
@@ -186,7 +199,7 @@ function App() {
   const openAccount = useCallback((id: string, date?: string) => setSelected({ id, date }), [])
   const openTask = useCallback((id: string) => setTask(id), [])
   const openBatches = useCallback(() => setPage(2), [])
-  const openApprovals = useCallback(() => setPage(4), [])
+  const openApprovals = useCallback(() => setPage(5), [])
   const openToday = useCallback(() => setPage(3), [])
   const openOverview = useCallback(() => setPage(0), [])
   const openNewAccount = useCallback(() => setModal('account'), [])
@@ -284,7 +297,7 @@ function App() {
               </span>
               <UiIcon icon={icon} size={14} />
               {label}
-              {i === 4 && pendingApprovalItems > 0 && <em>{pendingApprovalItems}</em>}
+              {i === 5 && pendingApprovalItems > 0 && <em>{pendingApprovalItems}</em>}
             </button>
           ))}
         </nav>
@@ -364,6 +377,8 @@ function App() {
             <Batches selected={batch} select={setBatch} />
           ) : page === 3 ? (
             <Today />
+          ) : page === 4 ? (
+            <Network />
           ) : (
             <Approvals />
           )}

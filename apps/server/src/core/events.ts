@@ -105,6 +105,10 @@ export class Hub {
       updatedAt: now(),
     })
   }
+  groupUpdate(groupId: string, kind: 'message' | 'status' | 'deleted') {
+    if (!this.listeners.size) return
+    this.emit({ type: 'group_update', groupId, kind, updatedAt: now() })
+  }
   clearStream(accountId: string) {
     for (const [key, event] of this.chatUpdates) {
       if (event.accountId === accountId) this.chatUpdates.delete(key)

@@ -724,7 +724,8 @@ def _handle_rpc(method: str, params: dict[str, Any]) -> dict[str, Any]:
     pooled = params.get("usePool", True) and not params.get("discoverIdentity")
     read_only = method in {"vm.health", "sessions.list", "chat.history", "approvals.list",
                            "media.fetch", "computer.context", "computer.preview", "account.verify",
-                           "connectors.list", "connectors.get", "custom_connectors.list"}
+                           "connectors.list", "connectors.get", "custom_connectors.list",
+                           "peers.overview"}
     for attempt in range(2):
         channel = _acquire_gateway(account_id, cookies, vm_id) if pooled else None
         if channel:
@@ -821,7 +822,305 @@ def _normalize_connector_row(c: dict[str, Any], cid: str) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------------------
+# Phase H: Native Muse Network (Trusted Network `peers.*`) normalization
+# ---------------------------------------------------------------------------
+
+def _iso_now() -> str:
+    now = time.time()
+    millis = int((now % 1) * 1000)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now)) + f".{millis:03d}Z"
+
+
+def _peer_pick(obj: Any, *keys: str) -> Any:
+    if not isinstance(obj, dict):
+        return None
+    for key in keys:
+        value = obj.get(key)
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def _peer_text(obj: Any, *keys: str) -> str:
+    value = _peer_pick(obj, *keys)
+    return str(value).strip() if value is not None else ""
+
+
+def _peer_dict(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    for wrapper in ("data", "result"):
+        inner = raw.get(wrapper)
+        if isinstance(inner, dict):
+            merged = dict(inner)
+            for key, value in raw.items():
+                if key != wrapper:
+                    merged.setdefault(key, value)
+            out = merged
+    return out
+
+
+def _peer_list(raw: Any, *keys: str) -> list[Any]:
+    if isinstance(raw, list):
+        return raw
+    if not isinstance(raw, dict):
+        return []
+    for layer in (raw, raw.get("data"), raw.get("result")):
+        if isinstance(layer, list):
+            return layer
+        if isinstance(layer, dict):
+            for key in (*keys, "items", "list", "rows", "results", "data"):
+                value = layer.get(key)
+                if isinstance(value, list):
+                    return value
+                if isinstance(value, dict):
+                    for inner_key in ("items", "list", "rows", "data"):
+                        inner = value.get(inner_key)
+                        if isinstance(inner, list):
+                            return inner
+    return []
+
+
+def _norm_peer(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    nested = raw.get("peer") if isinstance(raw.get("peer"), dict) else {}
+
+    def pick(*keys: str) -> Any:
+        value = _peer_pick(raw, *keys)
+        return value if value is not None else _peer_pick(nested, *keys)
+
+    muse_id = str(pick("muse_id", "peer_muse_id", "museId", "peerMuseId", "id") or "").strip()
+    if not muse_id:
+        return None
+    display = str(
+        pick("display_name", "displayName", "peer_name", "peerName", "name", "label", "handle")
+        or muse_id
+    ).strip()
+    item: dict[str, Any] = {"museId": muse_id, "displayName": display or muse_id}
+    connection_id = pick("connection_id", "connectionId")
+    if connection_id:
+        item["connectionId"] = str(connection_id)
+    state = pick("connection_state", "connectionState", "state", "status")
+    if state:
+        item["state"] = str(state)
+    updated = pick("updated_at", "updatedAt", "last_seen_at", "lastSeenAt")
+    if updated is not None:
+        item["updatedAt"] = str(updated)
+    item["raw"] = raw
+    return item
+
+
+def _norm_invite(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    row = _peer_dict(raw)
+    nested = row.get("invite") if isinstance(row.get("invite"), dict) else {}
+
+    def pick(*keys: str) -> Any:
+        value = _peer_pick(row, *keys)
+        return value if value is not None else _peer_pick(nested, *keys)
+
+    invite_id = str(pick("invite_id", "inviteId", "id") or "").strip()
+    if not invite_id:
+        return None
+    item: dict[str, Any] = {"inviteId": invite_id, "link": None, "raw": raw}
+    link = str(
+        pick("link", "invite_link", "inviteLink", "url", "invite_url", "inviteUrl", "share_link", "shareLink")
+        or ""
+    ).strip()
+    if link:
+        item["link"] = link
+    for field, keys in (
+        ("status", ("status", "state")),
+        ("targetName", ("target_name", "targetName", "target_display_name", "targetDisplayName")),
+        ("createdAt", ("created_at", "createdAt")),
+        ("expiresAt", ("expires_at", "expiresAt")),
+    ):
+        value = pick(*keys)
+        if value is not None and value != "":
+            item[field] = str(value)
+    return item
+
+
+def _norm_inbox(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    row = _peer_dict(raw)
+    delivery_id = _peer_text(row, "delivery_id", "deliveryId", "id")
+    if not delivery_id:
+        return None
+    item: dict[str, Any] = {"deliveryId": delivery_id, "raw": raw}
+    for field, keys in (
+        ("fromMuseId", ("from_muse_id", "fromMuseId", "sender_muse_id", "senderMuseId", "peer_muse_id", "peerMuseId")),
+        ("fromName", ("from_name", "fromName", "sender_name", "senderName", "peer_name", "peerName", "display_name", "displayName")),
+        ("inviteId", ("invite_id", "inviteId")),
+        ("message", ("message", "text", "note", "preview", "body", "summary")),
+        ("createdAt", ("created_at", "createdAt", "received_at", "receivedAt")),
+    ):
+        value = _peer_pick(row, *keys)
+        if value is not None and value != "":
+            item[field] = str(value)
+    return item
+
+
+def _norm_request(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    row = _peer_dict(raw)
+    nested = row.get("request") if isinstance(row.get("request"), dict) else {}
+    gen_id = _peer_text(
+        row, "relationship_generation_id", "relationshipGenerationId", "generation_id", "generationId", "id"
+    ) or _peer_text(nested, "relationship_generation_id", "relationshipGenerationId", "id")
+    if not gen_id:
+        return None
+    item: dict[str, Any] = {"relationshipGenerationId": gen_id, "raw": raw}
+    for field, keys in (
+        ("peerMuseId", ("peer_muse_id", "peerMuseId", "muse_id", "museId", "from_muse_id", "fromMuseId")),
+        ("peerName", ("peer_name", "peerName", "display_name", "displayName", "from_name", "fromName")),
+        ("status", ("status", "state")),
+        ("createdAt", ("created_at", "createdAt", "requested_at", "requestedAt")),
+    ):
+        value = _peer_pick(row, *keys)
+        if value is None:
+            value = _peer_pick(nested, *keys)
+        if value is not None and value != "":
+            item[field] = str(value)
+    sas = _peer_pick(row, "sas_code", "sasCode", "sas", "verification_code", "verificationCode")
+    if sas is None:
+        sas = _peer_pick(nested, "sas_code", "sasCode", "sas", "verification_code", "verificationCode")
+    item["sasCode"] = str(sas).strip() if sas is not None and str(sas).strip() else None
+    return item
+
+
+def _norm_activity(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    row = _peer_dict(raw)
+    activity_id = _peer_text(row, "activity_id", "activityId", "id")
+    if not activity_id:
+        return None
+    item: dict[str, Any] = {"activityId": activity_id, "raw": raw}
+    for field, keys in (
+        ("peerMuseId", ("peer_muse_id", "peerMuseId", "muse_id", "museId")),
+        ("peerName", ("peer_name", "peerName", "display_name", "displayName")),
+        ("summary", ("summary", "message", "description", "text", "title", "label")),
+        ("kind", ("kind", "type", "activity_type", "activityType")),
+        ("createdAt", ("created_at", "createdAt", "timestamp", "at")),
+    ):
+        value = _peer_pick(row, *keys)
+        if value is not None and value != "":
+            item[field] = str(value)
+    return item
+
+
+def _peer_overview(gw, params: dict[str, Any]) -> dict[str, Any]:
+    account_id = str(params.get("accountId") or "")
+    status_raw = gw.call_json("peers.status", body={}, timeout=15)
+    st = _peer_dict(status_raw)
+    identity = st.get("identity") if isinstance(st.get("identity"), dict) else {}
+    muse_id = _peer_text(identity, "muse_id", "museId", "id") or _peer_text(
+        st, "muse_id", "museId", "peer_muse_id", "peerMuseId", "id"
+    )
+    supported_raw = st.get("supported")
+    supported = bool(supported_raw) if supported_raw is not None else True
+    availability = _peer_text(st, "availability", "state", "status") or (
+        "available" if supported else "unavailable"
+    )
+    raw_features = st.get("features")
+    if isinstance(raw_features, dict):
+        features = sorted(str(k) for k, v in raw_features.items() if v)
+    elif isinstance(raw_features, list):
+        features = [str(x) for x in raw_features if isinstance(x, (str, int, float))]
+    else:
+        features = []
+    disabled = (not supported) or availability.lower() in (
+        "disabled", "unavailable", "unsupported", "not_supported", "not_available", "off"
+    )
+    peers_raw = invites_raw = inbox_raw = requests_raw = activity_raw = None
+    if not disabled:
+        def safe_call(route: str, body: dict[str, Any] | None = None, timeout: int = 15) -> Any:
+            try:
+                return gw.call_json(route, body=body or {}, timeout=timeout)
+            except Exception:
+                return None
+
+        peers_raw = safe_call("peers.list", {"limit": 100})
+        invites_raw = safe_call("peers.invites.list")
+        inbox_raw = safe_call("peers.inbox.list")
+        requests_raw = safe_call("peers.requests.list")
+        activity_raw = safe_call("peers.activity.list")
+
+    peers = [p for p in (_norm_peer(x) for x in _peer_list(peers_raw, "peers", "connections")) if p]
+    invites = [i for i in (_norm_invite(x) for x in _peer_list(invites_raw, "invites", "invitations")) if i]
+    inbox = [i for i in (_norm_inbox(x) for x in _peer_list(inbox_raw, "inbox", "deliveries", "items", "invitations")) if i]
+    requests = [r for r in (_norm_request(x) for x in _peer_list(requests_raw, "requests", "items")) if r]
+    activity = [a for a in (_norm_activity(x) for x in _peer_list(activity_raw, "activity", "events", "items")) if a]
+
+    def count_or(status_keys: tuple[str, ...], items: list[Any], raw: Any) -> int:
+        if raw is not None:
+            return len(items)
+        value = _peer_pick(st, *status_keys)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return max(0, int(value))
+        return len(items)
+
+    return {
+        "status": {
+            "accountId": account_id,
+            "museId": muse_id or None,
+            "supported": supported,
+            "availability": availability,
+            "features": features,
+            "peerCount": count_or(("peer_count", "peerCount"), peers, peers_raw),
+            "inboxCount": count_or(("inbox_count", "inboxCount", "pending_inbox_count"), inbox, inbox_raw),
+            "requestCount": count_or(("request_count", "requestCount", "pending_request_count"), requests, requests_raw),
+            "syncedAt": _iso_now(),
+        },
+        "peers": peers,
+        "invites": invites,
+        "inbox": inbox,
+        "requests": requests,
+        "activity": activity,
+    }
+
+
+def _parse_invite_link(link: str) -> tuple[str | None, str | None]:
+    try:
+        from urllib.parse import parse_qs, unquote, urlparse
+
+        parsed = urlparse(link)
+        query = parse_qs(parsed.query)
+        fragment = parse_qs(parsed.fragment)
+        token = None
+        for source in (query, fragment):
+            for key in ("token", "invite_token", "inviteToken", "code", "t"):
+                values = source.get(key)
+                if values and values[0].strip():
+                    token = values[0].strip()
+                    break
+            if token:
+                break
+        invite_id = None
+        for key in ("invite_id", "inviteId", "invite", "id"):
+            values = query.get(key)
+            if values and values[0].strip():
+                invite_id = values[0].strip()
+                break
+        if invite_id is None and parsed.scheme in ("muse", "muse-peer"):
+            parts = [part for part in parsed.path.split("/") if part]
+            if parts:
+                invite_id = unquote(parts[-1])
+        return token, invite_id
+    except Exception:
+        return None, None
+
+
 def _invoke(gw, method, params, info):
+    if method == "peers.overview":
+        return _peer_overview(gw, params)
     if method == "account.verify":
         health = gw.call_json("vm.health", body={}, timeout=12)
         sessions_raw = gw.call_json("sessions.list", body={}, timeout=12)
@@ -1213,6 +1512,205 @@ def _invoke(gw, method, params, info):
         cid = _validate_connector_id(params.get("connectorId"))
         res = gw.call_json("custom_connectors.delete", body={"id": cid, "connector_id": cid}, timeout=15)
         return {"ok": True, "connectorId": cid, "url": None, "status": "deleted", "raw": res}
+
+    if method == "peers.invite.create":
+        note = str(params.get("note") or "").strip()
+        body: dict[str, Any] = {"note": note[:500]} if note else {}
+        created_raw = gw.call_json("peers.invites.create", body=body, timeout=15)
+        created = _peer_dict(created_raw)
+        nested = created.get("invite") if isinstance(created.get("invite"), dict) else {}
+        invite_id = _peer_text(created, "invite_id", "inviteId", "id") or _peer_text(
+            nested, "invite_id", "inviteId", "id"
+        )
+        if not invite_id:
+            raise RuntimeError("peers.invites.create 未返回邀请 ID")
+        link = _peer_text(
+            created, "link", "invite_link", "inviteLink", "url", "invite_url", "inviteUrl"
+        ) or _peer_text(nested, "link", "invite_link", "inviteLink", "url")
+        token = _peer_text(created, "token", "invite_token", "inviteToken") or _peer_text(
+            nested, "token", "invite_token", "inviteToken"
+        )
+        raw_link: Any = None
+        if not link:
+            try:
+                raw_link = gw.call_json("peers.invites.link", path_params={"invite_id": invite_id}, timeout=15)
+                link_obj = _peer_dict(raw_link)
+                link = _peer_text(
+                    link_obj, "link", "invite_link", "inviteLink", "url", "invite_url", "inviteUrl",
+                    "share_link", "shareLink",
+                )
+                if not token:
+                    token = _peer_text(link_obj, "token", "invite_token", "inviteToken")
+            except Exception:
+                link = ""
+        result: dict[str, Any] = {"inviteId": invite_id, "link": link or None, "raw": created_raw}
+        if token:
+            result["token"] = token
+        status = _peer_text(created, "status", "state") or _peer_text(nested, "status", "state")
+        if status:
+            result["status"] = status
+        expires = _peer_pick(created, "expires_at", "expiresAt") or _peer_pick(nested, "expires_at", "expiresAt")
+        if expires is not None:
+            result["expiresAt"] = str(expires)
+        if raw_link is not None:
+            result["rawLink"] = raw_link
+        return result
+
+    if method == "peers.invite.accept":
+        link = str(params.get("inviteLink") or "").strip()
+        token = str(params.get("token") or "").strip()
+        invite_id = str(params.get("inviteId") or "").strip()
+        if link and not (token and invite_id):
+            parsed_token, parsed_id = _parse_invite_link(link)
+            if not token and parsed_token:
+                token = parsed_token
+            if not invite_id and parsed_id:
+                invite_id = parsed_id
+        if not (link or token or invite_id):
+            raise ValueError("请提供邀请链接、邀请令牌或邀请 ID")
+        open_body: dict[str, Any] = {}
+        if link:
+            open_body["link"] = link
+            open_body["invite_link"] = link
+        if token:
+            open_body["token"] = token
+        if invite_id:
+            open_body["invite_id"] = invite_id
+        opened_raw: Any = None
+        try:
+            opened_raw = gw.call_json("peers.invites.open", body=open_body, timeout=15)
+        except Exception:
+            opened_raw = None
+        opened = _peer_dict(opened_raw)
+        nested = opened.get("invite") if isinstance(opened.get("invite"), dict) else {}
+        for source in (opened, nested):
+            if not invite_id:
+                invite_id = _peer_text(source, "invite_id", "inviteId", "id")
+            if not token:
+                token = _peer_text(source, "token", "invite_token", "inviteToken")
+        accept_body: dict[str, Any] = {}
+        if invite_id:
+            accept_body["invite_id"] = invite_id
+        if token:
+            accept_body["token"] = token
+        if link:
+            accept_body["link"] = link
+            accept_body["invite_link"] = link
+        raw = gw.call_json("peers.invites.accept", body=accept_body, timeout=20)
+        return {
+            "ok": True,
+            "inviteId": invite_id or None,
+            "raw": raw if isinstance(raw, dict) else {"value": raw},
+        }
+
+    if method == "peers.invite.revoke":
+        invite_id = str(params.get("inviteId") or "").strip()
+        if not invite_id:
+            raise ValueError("请提供邀请 ID")
+        raw = gw.call_json("peers.invites.revoke", path_params={"invite_id": invite_id}, timeout=15)
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+
+    if method == "peers.inbox.accept":
+        delivery_id = str(params.get("deliveryId") or "").strip()
+        if not delivery_id:
+            raise ValueError("请提供收件箱投递 ID")
+        raw = gw.call_json(
+            "peers.inbox.acceptById",
+            path_params={"delivery_id": delivery_id},
+            timeout=20,
+        )
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+
+    if method == "peers.inbox.decline":
+        delivery_id = str(params.get("deliveryId") or "").strip()
+        if not delivery_id:
+            raise ValueError("请提供收件箱投递 ID")
+        raw = gw.call_json(
+            "peers.inbox.decline",
+            path_params={"delivery_id": delivery_id},
+            body={"delivery_id": delivery_id},
+            timeout=15,
+        )
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+
+    if method == "peers.request.confirm":
+        gen_id = str(params.get("relationshipGenerationId") or "").strip()
+        if not gen_id:
+            raise ValueError("请提供关系代际 ID")
+        raw = gw.call_json(
+            "peers.requests.confirm",
+            path_params={"relationship_generation_id": gen_id},
+            timeout=20,
+        )
+        raw_obj = raw if isinstance(raw, dict) else {}
+        sas = _peer_text(raw_obj, "sas_code", "sasCode", "sas", "verification_code", "verificationCode")
+        result: dict[str, Any] = {"ok": True, "raw": raw_obj}
+        if sas:
+            result["sasCode"] = sas
+        return result
+
+    if method == "peers.request.sas":
+        gen_id = str(params.get("relationshipGenerationId") or "").strip()
+        if not gen_id:
+            raise ValueError("请提供关系代际 ID")
+        raw = gw.call_json(
+            "peers.requests.sas",
+            path_params={"relationship_generation_id": gen_id},
+            timeout=15,
+        )
+        raw_obj = raw if isinstance(raw, dict) else {}
+        sas = _peer_text(raw_obj, "sas_code", "sasCode", "sas", "code", "verification_code", "verificationCode")
+        return {"sasCode": sas or None, "raw": raw_obj}
+
+    if method == "peers.disconnect":
+        connection_id = str(params.get("connectionId") or "").strip()
+        muse_id = str(params.get("museId") or "").strip()
+        if connection_id:
+            raw = gw.call_json(
+                "peers.connections.disconnect",
+                path_params={"connection_id": connection_id},
+                timeout=15,
+            )
+            return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+        if not muse_id:
+            raise ValueError("请提供要断开的 Peer 标识")
+        def part(key: str) -> str:
+            value = params.get(key)
+            return "" if value is None else str(value)
+        raw = gw.call_json(
+            "peers.disconnect",
+            path_params={
+                "muse_id": muse_id,
+                "relationship_generation_id": part("relationshipGenerationId"),
+                "relationship_revision": part("relationshipRevision"),
+                "relationship_started_at_ms": part("relationshipStartedAtMs"),
+                "request_expires_at_ms": part("requestExpiresAtMs"),
+            },
+            timeout=20,
+        )
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+
+    if method == "peers.reset_conversation":
+        muse_id = str(params.get("museId") or "").strip()
+        if not muse_id:
+            raise ValueError("请提供 Peer museId")
+        raw = gw.call_json(
+            "peers.reset_conversation",
+            path_params={"muse_id": muse_id},
+            timeout=15,
+        )
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
+
+    if method == "peers.activity.dismiss":
+        activity_id = str(params.get("activityId") or "").strip()
+        if not activity_id:
+            raise ValueError("请提供动态 ID")
+        raw = gw.call_json(
+            "peers.activity.dismiss",
+            path_params={"activity_id": activity_id},
+            timeout=15,
+        )
+        return {"ok": True, "raw": raw if isinstance(raw, dict) else {}}
 
     raise ValueError(f"unknown method: {method}")
 

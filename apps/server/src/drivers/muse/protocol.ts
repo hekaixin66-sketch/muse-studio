@@ -10,6 +10,13 @@ import type {
   ImportMuseCookie,
   MuseDriver,
   MuseEvent,
+  PeerAcceptInviteRequest,
+  PeerActivityItem,
+  PeerDisconnectRequest,
+  PeerInboxItem,
+  PeerInvite,
+  PeerRequestItem,
+  PeerSummary,
   ProtocolAccountInfo,
   ProtocolBrowserTask,
   ProtocolChatBootstrap,
@@ -28,6 +35,10 @@ import type {
   ProxyTestResult,
   SyncCursor,
   SyncResult,
+} from '@muse/shared'
+import {
+  PeerAccountOverview as PeerAccountOverviewSchema,
+  PeerInvite as PeerInviteSchema,
 } from '@muse/shared'
 import type { Hub } from '../../core/events.js'
 import { MediaDiskCache } from './media-cache.js'
@@ -125,6 +136,249 @@ function singleFlight<T>(map: Map<string, Promise<T>>, key: string, run: () => P
   const promise = run().finally(() => map.delete(key))
   map.set(key, promise)
   return promise
+}
+
+/* ---------------------------------------------------------------------------- *
+ * Phase H: Native Muse Network (`peers.*`) normalization helpers
+ * ---------------------------------------------------------------------------- */
+
+type UnknownRecord = Record<string, unknown>
+
+function asRecord(value: unknown): UnknownRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as UnknownRecord)
+    : {}
+}
+
+function asText(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function asIsoOrNull(value: unknown): string | null {
+  if (typeof value !== 'string' || !value.trim()) return null
+  const time = Date.parse(value)
+  return Number.isNaN(time) ? null : new Date(time).toISOString()
+}
+
+function firstTextFrom(sources: UnknownRecord[], keys: string[]): string | undefined {
+  for (const source of sources) {
+    for (const key of keys) {
+      const value = asText(source[key])
+      if (value) return value
+    }
+  }
+  return undefined
+}
+
+function normalizePeerSummary(raw: unknown): PeerSummary | undefined {
+  const row = asRecord(raw)
+  const nested = asRecord(row.peer)
+  const sources = [row, nested]
+  const museId = firstTextFrom(sources, ['museId', 'muse_id', 'peerMuseId', 'peer_muse_id', 'id'])
+  if (!museId) return undefined
+  const displayName =
+    firstTextFrom(sources, ['displayName', 'display_name', 'name', 'peerName', 'peer_name', 'handle']) ??
+    museId
+  const connectionId = firstTextFrom(sources, ['connectionId', 'connection_id'])
+  const state = firstTextFrom(sources, ['state', 'status', 'connectionState', 'connection_state'])
+  const updatedAt = firstTextFrom(sources, ['updatedAt', 'updated_at'])
+  return {
+    museId,
+    displayName,
+    ...(connectionId ? { connectionId } : {}),
+    ...(state ? { state } : {}),
+    ...(updatedAt ? { updatedAt } : {}),
+    raw,
+  }
+}
+
+function normalizePeerInvite(raw: unknown): PeerInvite | undefined {
+  const row = asRecord(raw)
+  const nested = asRecord(row.invite)
+  const sources = [row, nested]
+  const inviteId = firstTextFrom(sources, ['inviteId', 'invite_id', 'id'])
+  if (!inviteId) return undefined
+  const link =
+    firstTextFrom(sources, [
+      'link',
+      'inviteLink',
+      'invite_link',
+      'url',
+      'inviteUrl',
+      'invite_url',
+      'shareLink',
+      'share_link',
+    ]) ?? null
+  const status = firstTextFrom(sources, ['status', 'state'])
+  const targetName = firstTextFrom(sources, [
+    'targetName',
+    'target_name',
+    'targetDisplayName',
+    'target_display_name',
+  ])
+  const createdAt = firstTextFrom(sources, ['createdAt', 'created_at'])
+  const expiresAt = firstTextFrom(sources, ['expiresAt', 'expires_at'])
+  return {
+    inviteId,
+    link,
+    ...(status ? { status } : {}),
+    ...(targetName ? { targetName } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    ...(expiresAt ? { expiresAt } : {}),
+    raw,
+  }
+}
+
+function normalizePeerInbox(raw: unknown): PeerInboxItem | undefined {
+  const row = asRecord(raw)
+  const nested = asRecord(row.delivery)
+  const sources = [row, nested]
+  const deliveryId = firstTextFrom(sources, ['deliveryId', 'delivery_id', 'id'])
+  if (!deliveryId) return undefined
+  const fromMuseId = firstTextFrom(sources, [
+    'fromMuseId',
+    'from_muse_id',
+    'senderMuseId',
+    'sender_muse_id',
+    'peerMuseId',
+    'peer_muse_id',
+  ])
+  const fromName = firstTextFrom(sources, [
+    'fromName',
+    'from_name',
+    'senderName',
+    'sender_name',
+    'peerName',
+    'peer_name',
+    'displayName',
+    'display_name',
+  ])
+  const inviteId = firstTextFrom(sources, ['inviteId', 'invite_id'])
+  const message = firstTextFrom(sources, ['message', 'text', 'note', 'preview', 'body', 'summary'])
+  const createdAt = firstTextFrom(sources, ['createdAt', 'created_at', 'receivedAt', 'received_at'])
+  return {
+    deliveryId,
+    ...(fromMuseId ? { fromMuseId } : {}),
+    ...(fromName ? { fromName } : {}),
+    ...(inviteId ? { inviteId } : {}),
+    ...(message ? { message } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    raw,
+  }
+}
+
+function normalizePeerRequest(raw: unknown): PeerRequestItem | undefined {
+  const row = asRecord(raw)
+  const nested = asRecord(row.request)
+  const sources = [row, nested]
+  const relationshipGenerationId = firstTextFrom(sources, [
+    'relationshipGenerationId',
+    'relationship_generation_id',
+    'generationId',
+    'generation_id',
+    'id',
+  ])
+  if (!relationshipGenerationId) return undefined
+  const peerMuseId = firstTextFrom(sources, [
+    'peerMuseId',
+    'peer_muse_id',
+    'museId',
+    'muse_id',
+    'fromMuseId',
+    'from_muse_id',
+  ])
+  const peerName = firstTextFrom(sources, [
+    'peerName',
+    'peer_name',
+    'displayName',
+    'display_name',
+    'fromName',
+    'from_name',
+  ])
+  const status = firstTextFrom(sources, ['status', 'state'])
+  const sasCode = firstTextFrom(sources, [
+    'sasCode',
+    'sas_code',
+    'sas',
+    'verificationCode',
+    'verification_code',
+  ])
+  const createdAt = firstTextFrom(sources, ['createdAt', 'created_at', 'requestedAt', 'requested_at'])
+  return {
+    relationshipGenerationId,
+    ...(peerMuseId ? { peerMuseId } : {}),
+    ...(peerName ? { peerName } : {}),
+    ...(status ? { status } : {}),
+    sasCode: sasCode ?? null,
+    ...(createdAt ? { createdAt } : {}),
+    raw,
+  }
+}
+
+function normalizePeerActivity(raw: unknown): PeerActivityItem | undefined {
+  const row = asRecord(raw)
+  const nested = asRecord(row.activity)
+  const sources = [row, nested]
+  const activityId = firstTextFrom(sources, ['activityId', 'activity_id', 'id'])
+  if (!activityId) return undefined
+  const peerMuseId = firstTextFrom(sources, ['peerMuseId', 'peer_muse_id', 'museId', 'muse_id'])
+  const peerName = firstTextFrom(sources, ['peerName', 'peer_name', 'displayName', 'display_name'])
+  const summary = firstTextFrom(sources, ['summary', 'message', 'description', 'text', 'title', 'label'])
+  const kind = firstTextFrom(sources, ['kind', 'type', 'activityType', 'activity_type'])
+  const createdAt = firstTextFrom(sources, ['createdAt', 'created_at', 'timestamp', 'at'])
+  return {
+    activityId,
+    ...(peerMuseId ? { peerMuseId } : {}),
+    ...(peerName ? { peerName } : {}),
+    ...(summary ? { summary } : {}),
+    ...(kind ? { kind } : {}),
+    ...(createdAt ? { createdAt } : {}),
+    raw,
+  }
+}
+
+function normalizePeerOverview(accountId: string, raw: unknown) {
+  const data = asRecord(raw)
+  const statusRaw = asRecord(data.status)
+  const peers = (Array.isArray(data.peers) ? data.peers : [])
+    .map(normalizePeerSummary)
+    .filter((item): item is PeerSummary => Boolean(item))
+  const invites = (Array.isArray(data.invites) ? data.invites : [])
+    .map(normalizePeerInvite)
+    .filter((item): item is PeerInvite => Boolean(item))
+  const inbox = (Array.isArray(data.inbox) ? data.inbox : [])
+    .map(normalizePeerInbox)
+    .filter((item): item is PeerInboxItem => Boolean(item))
+  const requests = (Array.isArray(data.requests) ? data.requests : [])
+    .map(normalizePeerRequest)
+    .filter((item): item is PeerRequestItem => Boolean(item))
+  const activity = (Array.isArray(data.activity) ? data.activity : [])
+    .map(normalizePeerActivity)
+    .filter((item): item is PeerActivityItem => Boolean(item))
+  const countOf = (key: string, fallback: number) => {
+    const value = statusRaw[key]
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+      ? Math.trunc(value)
+      : fallback
+  }
+  return PeerAccountOverviewSchema.parse({
+    status: {
+      accountId,
+      museId: asText(statusRaw.museId) ?? null,
+      supported: typeof statusRaw.supported === 'boolean' ? statusRaw.supported : true,
+      availability: asText(statusRaw.availability) ?? 'unavailable',
+      features: Array.isArray(statusRaw.features) ? statusRaw.features.map((f) => String(f)) : [],
+      peerCount: countOf('peerCount', peers.length),
+      inboxCount: countOf('inboxCount', inbox.length),
+      requestCount: countOf('requestCount', requests.length),
+      syncedAt: asIsoOrNull(statusRaw.syncedAt) ?? asIsoOrNull(statusRaw.synced_at),
+    },
+    peers,
+    invites,
+    inbox,
+    requests,
+    activity,
+  })
 }
 
 export class RealProtocolDriver implements MuseDriver {
@@ -1179,6 +1433,211 @@ export class RealProtocolDriver implements MuseDriver {
       15_000,
     )
     return { ok: true }
+  }
+
+  /* -------------------------------------------------------------------------- *
+   * Phase H: Native Muse Network (Trusted Network `peers.*`) & group sessions
+   * -------------------------------------------------------------------------- */
+
+  private async peerCall<T = Record<string, unknown>>(
+    accountId: string,
+    method: string,
+    extra: Record<string, unknown> = {},
+    timeoutMs = 20_000,
+  ): Promise<T> {
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    return this.bridge.call<T>(
+      proxyUrl,
+      method,
+      { accountId, cookies, vmId: row.vmId ?? undefined, ...extra },
+      timeoutMs,
+    )
+  }
+
+  async getPeersOverview(accountId: string) {
+    const raw = await this.peerCall<unknown>(accountId, 'peers.overview', {}, 35_000)
+    return normalizePeerOverview(accountId, raw)
+  }
+
+  async createPeerInvite(accountId: string, note?: string,): Promise<PeerInvite> {
+    const text = note?.trim()
+    const raw = await this.peerCall<unknown>(
+      accountId,
+      'peers.invite.create',
+      text ? { note: text.slice(0, 500) } : {},
+      25_000,
+    )
+    const invite = normalizePeerInvite(raw) ?? normalizePeerInvite(asRecord(raw).invite)
+    if (!invite) throw new BridgeError('BRIDGE_ERROR', 'Muse Network 未返回有效邀请')
+    return PeerInviteSchema.parse(invite)
+  }
+
+  async acceptPeerInvite(
+    accountId: string,
+    input: PeerAcceptInviteRequest,
+  ): Promise<{ ok: boolean; raw?: unknown }> {
+    const inviteLink = input.inviteLink?.trim()
+    const inviteId = input.inviteId?.trim()
+    const token = input.token?.trim()
+    if (!inviteLink && !inviteId && !token) {
+      throw new Error('请提供邀请链接、邀请令牌或邀请 ID')
+    }
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.invite.accept',
+      {
+        ...(inviteLink ? { inviteLink } : {}),
+        ...(inviteId ? { inviteId } : {}),
+        ...(token ? { token } : {}),
+      },
+      30_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async revokePeerInvite(accountId: string, inviteId: string): Promise<{ ok: boolean; raw?: unknown }> {
+    const id = inviteId.trim()
+    if (!id) throw new Error('请提供邀请 ID')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.invite.revoke',
+      { inviteId: id },
+      20_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async acceptPeerInbox(accountId: string, deliveryId: string): Promise<{ ok: boolean; raw?: unknown }> {
+    const id = deliveryId.trim()
+    if (!id) throw new Error('请提供收件箱投递 ID')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.inbox.accept',
+      { deliveryId: id },
+      25_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async declinePeerInbox(accountId: string, deliveryId: string): Promise<{ ok: boolean; raw?: unknown }> {
+    const id = deliveryId.trim()
+    if (!id) throw new Error('请提供收件箱投递 ID')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.inbox.decline',
+      { deliveryId: id },
+      20_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async confirmPeerRequest(
+    accountId: string,
+    relationshipGenerationId: string,
+  ): Promise<{ ok: boolean; sasCode?: string | null; raw?: unknown }> {
+    const id = relationshipGenerationId.trim()
+    if (!id) throw new Error('请提供关系代际 ID')
+    const res = await this.peerCall<{ ok?: boolean; sasCode?: unknown; raw?: unknown }>(
+      accountId,
+      'peers.request.confirm',
+      { relationshipGenerationId: id },
+      25_000,
+    )
+    const sasCode =
+      asText(res?.sasCode) ??
+      firstTextFrom([asRecord(res?.raw), asRecord(res)], ['sasCode', 'sas_code', 'sas', 'verification_code'])
+    return {
+      ok: res?.ok !== false,
+      ...(sasCode ? { sasCode } : {}),
+      raw: res?.raw ?? res,
+    }
+  }
+
+  async getPeerRequestSas(
+    accountId: string,
+    relationshipGenerationId: string,
+  ): Promise<{ sasCode: string | null; raw?: unknown }> {
+    const id = relationshipGenerationId.trim()
+    if (!id) throw new Error('请提供关系代际 ID')
+    const res = await this.peerCall<{ sasCode?: unknown; raw?: unknown }>(
+      accountId,
+      'peers.request.sas',
+      { relationshipGenerationId: id },
+      15_000,
+    )
+    const sasCode =
+      asText(res?.sasCode) ??
+      firstTextFrom([asRecord(res?.raw), asRecord(res)], ['sasCode', 'sas_code', 'sas', 'code'])
+    return { sasCode: sasCode ?? null, raw: res?.raw ?? res }
+  }
+
+  async disconnectPeer(
+    accountId: string,
+    input: PeerDisconnectRequest,
+  ): Promise<{ ok: boolean; raw?: unknown }> {
+    const payload: Record<string, unknown> = {}
+    const connectionId = input.connectionId?.trim()
+    const museId = input.museId?.trim()
+    if (connectionId) payload.connectionId = connectionId
+    if (museId) payload.museId = museId
+    if (input.relationshipGenerationId?.trim()) {
+      payload.relationshipGenerationId = input.relationshipGenerationId.trim()
+    }
+    if (input.relationshipRevision !== undefined) {
+      payload.relationshipRevision = input.relationshipRevision
+    }
+    if (input.relationshipStartedAtMs !== undefined) {
+      payload.relationshipStartedAtMs = input.relationshipStartedAtMs
+    }
+    if (input.requestExpiresAtMs !== undefined) {
+      payload.requestExpiresAtMs = input.requestExpiresAtMs
+    }
+    if (!connectionId && !museId) throw new Error('请提供要断开的 Peer 标识')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.disconnect',
+      payload,
+      25_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async resetPeerConversation(accountId: string, museId: string): Promise<{ ok: boolean; raw?: unknown }> {
+    const id = museId.trim()
+    if (!id) throw new Error('请提供要重置的 Peer 标识')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.reset_conversation',
+      { museId: id },
+      20_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async dismissPeerActivity(accountId: string, activityId: string): Promise<{ ok: boolean; raw?: unknown }> {
+    const id = activityId.trim()
+    if (!id) throw new Error('请提供 Peer 动态 ID')
+    const res = await this.peerCall<{ ok?: boolean; raw?: unknown }>(
+      accountId,
+      'peers.activity.dismiss',
+      { activityId: id },
+      15_000,
+    )
+    return { ok: res?.ok !== false, raw: res?.raw ?? res }
+  }
+
+  async ensureGroupSession(accountId: string, groupTitle: string): Promise<string> {
+    const { cookies, proxyUrl, row } = await this.getCredentials(accountId)
+    const title = `Muse 群聊 · ${groupTitle}`.slice(0, 80)
+    const created = await this.bridge.call<{ sessionId?: string }>(
+      proxyUrl,
+      'session.start',
+      { accountId, cookies, vmId: row.vmId ?? undefined, title },
+      25_000,
+    )
+    const sessionId = asText(created?.sessionId)
+    if (!sessionId) throw new BridgeError('BRIDGE_ERROR', '创建 Muse 群聊专用会话失败')
+    return sessionId
   }
 
   private getCachedMedia(cacheKey: string): { buffer: Buffer; mime: string } | undefined {

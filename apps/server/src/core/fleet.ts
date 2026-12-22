@@ -19,6 +19,15 @@ import type {
   DurableEvent,
   ImportMuseCookie,
   InjectPromptRequest,
+  PeerAcceptInviteRequest,
+  PeerAccountOverview,
+  PeerAutoMeshPairResult,
+  PeerAutoMeshResponse,
+  PeerCreateInviteRequest,
+  PeerDisconnectRequest,
+  PeerInboxItem,
+  PeerInvite,
+  PeerRequestItem,
   ProtocolConnectorConnectRequest,
   ProtocolConnectorDisconnectRequest,
   ProtocolConnectorReconnectRequest,
@@ -51,6 +60,69 @@ import { UploadStore } from './uploads.js'
 import { PromptTemplateStore, renderPromptContent } from './prompts.js'
 import { SkillStore } from './skills.js'
 import { AgentSessionStore } from './sessions.js'
+import { Groups } from './groups.js'
+
+function findPeerInbox(
+  overview: PeerAccountOverview | undefined,
+  inviteId: string,
+  otherMuseId: string | null,
+  otherName: string,
+): PeerInboxItem | undefined {
+  if (!overview) return undefined
+  const direct = overview.inbox.find((item) => {
+    const hasIdentity = Boolean(item.inviteId || item.fromMuseId || item.fromName)
+    if (!hasIdentity) return false
+    if (inviteId && item.inviteId === inviteId) return true
+    if (otherMuseId && item.fromMuseId === otherMuseId) return true
+    if (item.fromName && (item.fromName === otherName || (otherMuseId && item.fromName === otherMuseId))) {
+      return true
+    }
+    return false
+  })
+  if (direct) return direct
+  const anonymous = overview.inbox.filter((item) => !item.inviteId && !item.fromMuseId && !item.fromName)
+  return anonymous.length === 1 && overview.inbox.length === 1 ? anonymous[0] : undefined
+}
+
+function findPeerRequest(
+  overview: PeerAccountOverview | undefined,
+  otherMuseId: string | null,
+  otherName: string,
+): PeerRequestItem | undefined {
+  if (!overview) return undefined
+  const direct = overview.requests.find((request) => {
+    if (otherMuseId && request.peerMuseId === otherMuseId) return true
+    if (
+      request.peerName &&
+      (request.peerName === otherName || (otherMuseId && request.peerName === otherMuseId))
+    ) {
+      return true
+    }
+    return false
+  })
+  if (direct) return direct
+  const anonymous = overview.requests.filter((request) => !request.peerMuseId && !request.peerName)
+  return anonymous.length === 1 && overview.requests.length === 1 ? anonymous[0] : undefined
+}
+
+function pairIsConnected(
+  ovA: PeerAccountOverview | undefined,
+  ovB: PeerAccountOverview | undefined,
+  museA: string | null,
+  museB: string | null,
+): boolean {
+  const peersA = new Set((ovA?.peers ?? []).map((peer) => peer.museId))
+  const peersB = new Set((ovB?.peers ?? []).map((peer) => peer.museId))
+  if (museB && peersA.has(museB)) return true
+  if (museA && peersB.has(museA)) return true
+  return false
+}
+
+function peerInviteToken(invite: PeerInvite): string | undefined {
+  const raw = invite.raw as Record<string, unknown> | undefined
+  const token = raw && typeof raw.token === 'string' && raw.token.trim() ? raw.token.trim() : undefined
+  return token
+}
 
 export type Options = {
   dir: string
@@ -81,6 +153,7 @@ export class Fleet {
   readonly dispatch: Dispatcher
   readonly activity: ActivityEngine
   readonly scheduler: Scheduler
+  readonly groups: Groups
   private timers = new Set<NodeJS.Timeout>()
   private retryTimers = new Map<string, NodeJS.Timeout>()
   private subscriptions = new Map<string, AbortController>()
@@ -119,6 +192,7 @@ export class Fleet {
       connector: this.connector,
     })
     this.journal = new Journal(this.db, this.hub)
+    this.groups = new Groups(this)
     this.dispatch = new Dispatcher(this.journal, this.registry, options.jitter, this.uploads)
     this.activity = new ActivityEngine(this.db, () => this.prefs.value.timezone)
     this.scheduler = new Scheduler(this.db, () => this.prefs.value.timezone, {
@@ -462,6 +536,250 @@ export class Fleet {
     if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
     return this.protocol.deleteCustomConnector(id, connectorId)
   }
+  private requireProtocolDriver(id: string) {
+    const a = this.registry.get(id)
+    if (a.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+    return a
+  }
+  async protocolPeersOverview(id: string) {
+    this.requireProtocolDriver(id)
+    return this.protocol.getPeersOverview(id)
+  }
+  async protocolCreatePeerInvite(id: string, input: PeerCreateInviteRequest = {}) {
+    this.requireProtocolDriver(id)
+    return this.protocol.createPeerInvite(id, input.note)
+  }
+  async protocolAcceptPeerInvite(id: string, input: PeerAcceptInviteRequest) {
+    this.requireProtocolDriver(id)
+    return this.protocol.acceptPeerInvite(id, input)
+  }
+  async protocolAcceptPeerInbox(id: string, deliveryId: string) {
+    this.requireProtocolDriver(id)
+    return this.protocol.acceptPeerInbox(id, deliveryId)
+  }
+  async protocolDeclinePeerInbox(id: string, deliveryId: string) {
+    this.requireProtocolDriver(id)
+    return this.protocol.declinePeerInbox(id, deliveryId)
+  }
+  async protocolConfirmPeerRequest(id: string, relationshipGenerationId: string) {
+    this.requireProtocolDriver(id)
+    return this.protocol.confirmPeerRequest(id, relationshipGenerationId)
+  }
+  async protocolDisconnectPeer(id: string, input: PeerDisconnectRequest) {
+    this.requireProtocolDriver(id)
+    return this.protocol.disconnectPeer(id, input)
+  }
+  async autoMeshPeers(accountIds: string[]): Promise<PeerAutoMeshResponse> {
+    const unique = [...new Set(accountIds.map((item) => item.trim()).filter(Boolean))]
+    if (unique.length < 2) throw new Error('请至少选择 2 个 Protocol 账号进行一键互联')
+    if (unique.length > 20) throw new Error('一键互联最多选择 20 个账号')
+    const accounts = unique.map((id) => {
+      const account = this.registry.get(id)
+      if (account.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+      return account
+    })
+    const overviews = new Map<string, PeerAccountOverview>()
+    const overviewErrors = new Map<string, string>()
+    await Promise.all(
+      accounts
+        .filter((account) => account.connection === 'online')
+        .map(async (account) => {
+          try {
+            overviews.set(account.accountId, await this.protocol.getPeersOverview(account.accountId))
+          } catch (error) {
+            overviewErrors.set(
+              account.accountId,
+              error instanceof Error ? error.message : '读取 Muse Network 状态失败',
+            )
+          }
+        }),
+    )
+    const pairs: PeerAutoMeshPairResult[] = []
+    for (let i = 0; i < accounts.length; i++) {
+      for (let j = i + 1; j < accounts.length; j++) {
+        const a = accounts[i]
+        const b = accounts[j]
+        const base: PeerAutoMeshPairResult = {
+          accountAId: a.accountId,
+          accountAName: a.name,
+          museAId: overviews.get(a.accountId)?.status.museId ?? null,
+          accountBId: b.accountId,
+          accountBName: b.name,
+          museBId: overviews.get(b.accountId)?.status.museId ?? null,
+          status: 'failed',
+          message: '',
+        }
+        try {
+          if (a.connection !== 'online' || b.connection !== 'online') {
+            const offline = [a, b]
+              .filter((item) => item.connection !== 'online')
+              .map((item) => item.name)
+            pairs.push({
+              ...base,
+              status: 'failed',
+              message: `账号未在线（${offline.join('、')}），无法发起互联`,
+            })
+            continue
+          }
+          const overviewError = overviewErrors.get(a.accountId) ?? overviewErrors.get(b.accountId)
+          if (overviewError) {
+            pairs.push({
+              ...base,
+              status: 'failed',
+              message: `读取 Muse Network 状态失败：${overviewError}`,
+            })
+            continue
+          }
+          pairs.push(await this.meshPeerPair(a, b, overviews, base))
+        } catch (error) {
+          const message = error instanceof Error ? error.message : '未知错误'
+          pairs.push({ ...base, status: 'failed', message: `互联失败：${message}` })
+        }
+      }
+    }
+    const connected = pairs.filter(
+      (pair) => pair.status === 'connected' || pair.status === 'already_connected',
+    ).length
+    const pending = pairs.filter(
+      (pair) => pair.status === 'pending_confirmation' || pair.status === 'pending_accept',
+    ).length
+    const failed = pairs.filter((pair) => pair.status === 'failed').length
+    return {
+      ok: failed === 0,
+      totalPairs: pairs.length,
+      connected,
+      pending,
+      failed,
+      pairs,
+      generatedAt: now(),
+    }
+  }
+  private async meshPeerPair(
+    a: Account,
+    b: Account,
+    overviews: Map<string, PeerAccountOverview>,
+    base: PeerAutoMeshPairResult,
+  ): Promise<PeerAutoMeshPairResult> {
+    let ovA = overviews.get(a.accountId)
+    let ovB = overviews.get(b.accountId)
+    const refresh = async () => {
+      const [nextA, nextB] = await Promise.all([
+        this.protocol.getPeersOverview(a.accountId),
+        this.protocol.getPeersOverview(b.accountId),
+      ])
+      ovA = nextA
+      ovB = nextB
+      overviews.set(a.accountId, nextA)
+      overviews.set(b.accountId, nextB)
+    }
+    const museA = ovA?.status.museId ?? base.museAId ?? null
+    const museB = ovB?.status.museId ?? base.museBId ?? null
+    if (pairIsConnected(ovA, ovB, museA, museB)) {
+      return {
+        ...base,
+        museAId: museA,
+        museBId: museB,
+        status: 'already_connected',
+        message: '双方已建立 Muse Network 互联',
+      }
+    }
+    const invite = await this.protocol.createPeerInvite(
+      a.accountId,
+      `Auto-Mesh · ${a.name} ↔ ${b.name}`,
+    )
+    const accepted = await this.protocol.acceptPeerInvite(b.accountId, {
+      ...(invite.link ? { inviteLink: invite.link } : {}),
+      inviteId: invite.inviteId,
+    })
+    if (!accepted.ok) throw new Error('对方账号未能接受邀请')
+    const inviteToken = peerInviteToken(invite)
+    const inviteFields: Partial<PeerAutoMeshPairResult> = {
+      inviteId: invite.inviteId,
+      ...(invite.link ? { inviteLink: invite.link } : {}),
+      ...(inviteToken ? { inviteToken } : {}),
+    }
+    let sasCode: string | null = null
+    let stagnant = 0
+    for (let step = 0; step < 7; step++) {
+      await refresh()
+      if (pairIsConnected(ovA, ovB, museA, museB)) {
+        return {
+          ...base,
+          museAId: museA,
+          museBId: museB,
+          ...inviteFields,
+          ...(sasCode ? { sasCode } : {}),
+          status: 'connected',
+          message: '已自动完成邀请、接受与关系确认，互联已生效',
+        }
+      }
+      const sides: Array<{
+        account: Account
+        overview: PeerAccountOverview | undefined
+        otherMuseId: string | null
+        otherName: string
+      }> = [
+        { account: a, overview: ovA, otherMuseId: museB, otherName: b.name },
+        { account: b, overview: ovB, otherMuseId: museA, otherName: a.name },
+      ]
+      let progressed = false
+      for (const side of sides) {
+        const request = findPeerRequest(side.overview, side.otherMuseId, side.otherName)
+        if (!request) continue
+        const confirmed = await this.protocol.confirmPeerRequest(
+          side.account.accountId,
+          request.relationshipGenerationId,
+        )
+        if (confirmed.sasCode) sasCode = confirmed.sasCode
+        else if (request.sasCode) sasCode = request.sasCode
+        progressed = true
+        break
+      }
+      if (progressed) continue
+      for (const side of sides) {
+        const item = findPeerInbox(
+          side.overview,
+          invite.inviteId,
+          side.otherMuseId,
+          side.otherName,
+        )
+        if (!item) continue
+        await this.protocol.acceptPeerInbox(side.account.accountId, item.deliveryId)
+        progressed = true
+        break
+      }
+      if (progressed) continue
+      if (stagnant === 0 && step < 5) {
+        stagnant += 1
+        await new Promise((resolve) => setTimeout(resolve, 300))
+        continue
+      }
+      break
+    }
+    const pendingRequest =
+      findPeerRequest(ovA, museB, b.name) ?? findPeerRequest(ovB, museA, a.name)
+    if (pendingRequest?.sasCode && !sasCode) sasCode = pendingRequest.sasCode
+    if (pendingRequest) {
+      return {
+        ...base,
+        museAId: museA,
+        museBId: museB,
+        ...inviteFields,
+        ...(sasCode ? { sasCode } : {}),
+        status: 'pending_confirmation',
+        message: '已发起关系确认，等待双方确认 SAS 码后生效',
+      }
+    }
+    return {
+      ...base,
+      museAId: museA,
+      museBId: museB,
+      ...inviteFields,
+      ...(sasCode ? { sasCode } : {}),
+      status: 'pending_accept',
+      message: '邀请已送达，等待对方账号在收件箱中接受',
+    }
+  }
   async dispatchApiStatus(): Promise<DispatchApiStatus> {
     const hash = await this.prefs.vault.get('dispatch-api-key-hash')
     const createdAt = (await this.prefs.vault.get('dispatch-api-key-at')) ?? null
@@ -728,6 +1046,7 @@ export class Fleet {
       this.db.run('DELETE FROM tasks WHERE accountId=?', id)
       this.db.run('DELETE FROM account_state WHERE accountId=?', id)
       this.db.run('DELETE FROM accounts WHERE accountId=?', id)
+      this.groups.removeAccountFromGroups(id)
       this.db.afterCommit(this.hub.snapshot)
     }, true)
     return { ok: true }
@@ -765,6 +1084,7 @@ export class Fleet {
       this.db.run(`UPDATE account_state SET taskId=NULL WHERE accountId IN (${mockAcctFilter})`)
       this.db.run(`DELETE FROM tasks WHERE accountId IN (${mockAcctFilter})`)
       this.db.run(`DELETE FROM account_state WHERE accountId IN (${mockAcctFilter})`)
+      for (const mockAccountId of ids) this.groups.removeAccountFromGroups(mockAccountId)
       this.db.run("DELETE FROM accounts WHERE driver='mock'")
       // Remove orphaned mock-only batches that have no remaining tasks
       this.db.run(
@@ -1367,6 +1687,11 @@ export class Fleet {
   async close() {
     this.closed = true
     this.connector.abortAll()
+    for (const group of this.groups.listGroups()) {
+      if (group.activeRunId) {
+        await this.groups.abortRun(group.id, { silent: true }).catch(() => {})
+      }
+    }
     for (const timer of this.timers) clearTimeout(timer)
     this.subscriptions.forEach((c) => c.abort())
     await this.dispatch.close()

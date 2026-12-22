@@ -15,6 +15,7 @@ import {
   CreateAccount,
   CreateAgentSession,
   CreateAgentSkill,
+  CreateMuseGroupRequest,
   CreatePromptTemplate,
   CreateSchedule,
   day,
@@ -24,6 +25,10 @@ import {
   InjectPromptRequest,
   LlmModelsRequest,
   LlmTestRequest,
+  PeerAcceptInviteRequest,
+  PeerAutoMeshRequest,
+  PeerCreateInviteRequest,
+  PeerDisconnectRequest,
   PlanBatchRequest,
   PreviewRequest,
   ProtocolCancelChat,
@@ -33,11 +38,13 @@ import {
   ProtocolCustomConnectorRegisterRequest,
   ProtocolSendChat,
   ProxyTestRequest,
+  SendGroupMessageRequest,
   StartBrowserLogin,
   SteerRequest,
   Tags,
   UpdateAgentSession,
   UpdateAgentSkill,
+  UpdateMuseGroupRequest,
   UpdatePromptTemplate,
   UpdateProxySettings,
   UpdateSchedule,
@@ -88,6 +95,17 @@ const connectorItemParams = z.object({
   connectorId: z.string().min(1).max(128),
 })
 const cancelConnectorBody = z.object({ taskId: z.string().trim().min(1).max(128).optional() })
+const groupMessagesQuery = z.object({
+  limit: z.coerce.number().int().positive().max(1000).optional().catch(undefined),
+})
+const peerInboxParams = z.object({
+  id: z.string().min(1).max(128),
+  deliveryId: z.string().min(1).max(256),
+})
+const peerRequestParams = z.object({
+  id: z.string().min(1).max(128),
+  genId: z.string().min(1).max(256),
+})
 const query = z.object({ date: day.optional() })
 const notFoundErrors = new Set([
   '账号不存在',
@@ -97,6 +115,7 @@ const notFoundErrors = new Set([
   '提示词模板不存在',
   '技能不存在',
   '主控会话不存在',
+  '群聊不存在',
 ])
 const safeErrors = new Set([
   '提示词模板短名已被使用',
@@ -170,6 +189,21 @@ const safeErrors = new Set([
   '分发 API Key 无效或未启用',
   'Base URL 仅允许 https 或本机回环 http 地址',
   '模型返回的任务拆解格式无效，请重试',
+  '群聊名称不能为空',
+  '群聊至少需要 2 名成员',
+  '群聊最多支持 12 名成员',
+  '群聊成员必须来自同一种接入驱动，不能混拉 mock / protocol / connector',
+  '该群聊正在协同运行中，请稍候完成或先停止当前协作',
+  '未找到被提及的群成员',
+  '请至少选择 2 个 Protocol 账号进行一键互联',
+  '一键互联最多选择 20 个账号',
+  '请提供邀请链接、邀请令牌或邀请 ID',
+  '请提供邀请 ID',
+  '请提供收件箱投递 ID',
+  '请提供关系代际 ID',
+  '请提供要断开的 Peer 标识',
+  'Muse Network 未返回有效邀请',
+  '对方账号未能接受邀请',
 ])
 export async function createApp(options: Options & { serveWeb?: boolean }) {
   const app = Fastify({ logger: false, bodyLimit: 65536 })
@@ -243,7 +277,15 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
         /^\/api\/accounts\/[^/]+\/connector\/cancel(?:\?|$)/.test(req.url) ||
         /^\/api\/accounts\/[^/]+\/protocol\/connectors\/[^/]+\/(?:connect|reconnect|disconnect)(?:\?|$)/.test(
           req.url,
-        )
+        ) ||
+        /^\/api\/groups\/[^/]+\/abort(?:\?|$)/.test(req.url) ||
+        /^\/api\/accounts\/[^/]+\/protocol\/peers\/(?:invite|accept-invite|disconnect)(?:\?|$)/.test(
+          req.url,
+        ) ||
+        /^\/api\/accounts\/[^/]+\/protocol\/peers\/inbox\/[^/]+\/(?:accept|decline)(?:\?|$)/.test(
+          req.url,
+        ) ||
+        /^\/api\/accounts\/[^/]+\/protocol\/peers\/requests\/[^/]+\/confirm(?:\?|$)/.test(req.url)
       const binaryUpload =
         req.method === 'POST' &&
         req.routeOptions.url === '/api/uploads' &&
@@ -482,6 +524,82 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
   app.delete('/api/accounts/:id/protocol/custom-connectors/:connectorId', (req) => {
     const p = connectorItemParams.parse(req.params)
     return fleet.protocolDeleteCustomConnector(p.id, p.connectorId)
+  })
+  /* -------------------------------------------------------------------------- *
+   * Phase H — Multi-Muse Squad Group Chat ("拉群干活")
+   * -------------------------------------------------------------------------- */
+  app.get('/api/groups', () => fleet.groups.listGroups())
+  app.post('/api/groups', (req) =>
+    fleet.groups.createGroup(CreateMuseGroupRequest.parse(req.body)),
+  )
+  app.get('/api/groups/:id', (req) => fleet.groups.getGroup(key.parse(req.params).id))
+  app.patch('/api/groups/:id', (req) =>
+    fleet.groups.updateGroup(
+      key.parse(req.params).id,
+      UpdateMuseGroupRequest.parse(req.body ?? {}),
+    ),
+  )
+  app.delete('/api/groups/:id', (req) => fleet.groups.deleteGroup(key.parse(req.params).id))
+  app.get('/api/groups/:id/messages', (req) =>
+    fleet.groups.listMessages(
+      key.parse(req.params).id,
+      groupMessagesQuery.parse(req.query ?? {}).limit,
+    ),
+  )
+  app.post('/api/groups/:id/messages', (req) =>
+    fleet.groups.sendMessage(
+      key.parse(req.params).id,
+      SendGroupMessageRequest.parse(req.body),
+    ),
+  )
+  app.post('/api/groups/:id/abort', (req) => fleet.groups.abortRun(key.parse(req.params).id))
+  app.get('/api/groups/:id/export', (req, reply) => {
+    const id = key.parse(req.params).id
+    const markdown = fleet.groups.exportMarkdown(id)
+    return reply
+      .type('text/markdown; charset=utf-8')
+      .header('Content-Disposition', `attachment; filename="muse-group-${id}.md"`)
+      .send(markdown)
+  })
+  /* -------------------------------------------------------------------------- *
+   * Phase H — Native Muse Network (`peers.*`) & fleet Auto-Mesh
+   * -------------------------------------------------------------------------- */
+  app.get('/api/accounts/:id/protocol/peers', (req) =>
+    fleet.protocolPeersOverview(key.parse(req.params).id),
+  )
+  app.post('/api/accounts/:id/protocol/peers/invite', (req) =>
+    fleet.protocolCreatePeerInvite(
+      key.parse(req.params).id,
+      PeerCreateInviteRequest.parse(req.body ?? {}),
+    ),
+  )
+  app.post('/api/accounts/:id/protocol/peers/accept-invite', (req) =>
+    fleet.protocolAcceptPeerInvite(
+      key.parse(req.params).id,
+      PeerAcceptInviteRequest.parse(req.body ?? {}),
+    ),
+  )
+  app.post('/api/accounts/:id/protocol/peers/inbox/:deliveryId/accept', (req) => {
+    const p = peerInboxParams.parse(req.params)
+    return fleet.protocolAcceptPeerInbox(p.id, p.deliveryId)
+  })
+  app.post('/api/accounts/:id/protocol/peers/inbox/:deliveryId/decline', (req) => {
+    const p = peerInboxParams.parse(req.params)
+    return fleet.protocolDeclinePeerInbox(p.id, p.deliveryId)
+  })
+  app.post('/api/accounts/:id/protocol/peers/requests/:genId/confirm', (req) => {
+    const p = peerRequestParams.parse(req.params)
+    return fleet.protocolConfirmPeerRequest(p.id, p.genId)
+  })
+  app.post('/api/accounts/:id/protocol/peers/disconnect', (req) =>
+    fleet.protocolDisconnectPeer(
+      key.parse(req.params).id,
+      PeerDisconnectRequest.parse(req.body ?? {}),
+    ),
+  )
+  app.post('/api/protocol/peers/auto-mesh', (req) => {
+    const body = PeerAutoMeshRequest.parse(req.body)
+    return fleet.autoMeshPeers(body.accountIds)
   })
   app.post('/api/connector/:id/pull-task', async (req) => {
     const id = key.parse(req.params).id

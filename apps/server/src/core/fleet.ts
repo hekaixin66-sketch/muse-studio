@@ -687,12 +687,13 @@ export class Fleet {
       a.accountId,
       `Auto-Mesh · ${a.name} ↔ ${b.name}`,
     )
+    const inviteToken = peerInviteToken(invite)
     const accepted = await this.protocol.acceptPeerInvite(b.accountId, {
       ...(invite.link ? { inviteLink: invite.link } : {}),
+      ...(inviteToken ? { token: inviteToken } : {}),
       inviteId: invite.inviteId,
     })
     if (!accepted.ok) throw new Error('对方账号未能接受邀请')
-    const inviteToken = peerInviteToken(invite)
     const inviteFields: Partial<PeerAutoMeshPairResult> = {
       inviteId: invite.inviteId,
       ...(invite.link ? { inviteLink: invite.link } : {}),

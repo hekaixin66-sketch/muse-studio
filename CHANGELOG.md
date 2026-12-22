@@ -4,6 +4,20 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] - 2026-12-22
+
+### Added
+- **Phase H — Native Muse Network (`peers.*`) & Multi-Muse Squad Group Chat（「群聊互联 / 拉群干活」）**:
+  - **Multi-Muse Group Chat Orchestrator (`apps/server/src/core/groups.ts`, `apps/server/src/routes/app.ts`)**:
+    - SQLite-backed squad rooms (`muse_groups`, `muse_group_members`, `muse_group_messages`) supporting 2–12 same-driver Muses (`protocol` / `mock` / `connector`) with strict driver isolation, role assignment & ordering, and automatic cleanup on account removal.
+    - Dual collaboration modes: **Concurrent Broadcast** (`@mention` specific members or `@所有人`) and **Multi-Round Relay Roundtable** (1–3 rounds passing prior member outputs to the next Muse), plus multimodal attachment forwarding, live `group_update` SSE sync, mid-run `POST /api/groups/:id/abort`, per-member dedicated `session.start` group sessions on real Protocol accounts, and `.md` transcript export (`GET /api/groups/:id/export`).
+  - **Native Meta Muse Trusted Network (`apps/server/python/muse_bridge.py`, `apps/server/src/drivers/muse/protocol.ts`, `apps/server/src/core/fleet.ts`)**:
+    - Exposed native `muse-cli` `peers.*` RPCs over the multiplexed Noise Gateway (`peers.overview`, `peers.invite.create/accept/revoke`, `peers.inbox.accept/decline`, `peers.request.confirm`, `peers.request.sas`, `peers.disconnect`, `peers.reset_conversation`, `peers.activity.dismiss`).
+    - Added REST endpoints `/api/accounts/:id/protocol/peers*` and **Fleet Auto-Mesh** (`POST /api/protocol/peers/auto-mesh`) that detects existing peer edges and orchestrates invite → accept → inbox accept → relationship confirmation across 2–20 selected Protocol accounts with per-pair status & SAS code reporting.
+  - **Frontend 「群聊互联」 Workspace (`apps/web/src/network.tsx`, `apps/web/src/main.tsx`, `apps/web/src/style.css`)**:
+    - New top-level 「群聊互联」 tab with dual sub-views: **「拉群干活」** (group creation modal with 4 role presets, member status dots, `@mention` pills, broadcast/relay & round toggles, attachments, stop run, `.md` export) and **「Muse Network 原生互联」** (fleet Auto-Mesh selector + per-account `muse_id`, invite link generator/accepter, connected peers, inbox, pending confirmation requests, and activity feed).
+  - **Integration Tests (`apps/server/test/phase_h_network_groups.test.ts`)**: Comprehensive automated tests covering group CRUD, same-driver isolation, account cleanup, mock broadcast/`@mention`/relay/export, protocol dedicated `session.start` + attachments + abort, native `peers.*` RPCs, and fleet Auto-Mesh.
+
 ## [0.7.0] - 2026-12-21
 
 ### Added

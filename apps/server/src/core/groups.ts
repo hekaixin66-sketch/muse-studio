@@ -657,22 +657,23 @@ export class Groups {
     if (!groupIds.length) return []
     const affected: string[] = []
     for (const groupId of groupIds) {
-      const run = this.runs.get(groupId)
-      if (run) {
-        run.controller.abort()
-        for (const activeId of run.activeProtocol) {
-          if (activeId === accountId) {
-            const sessionId = run.activeProtocolSessions.get(activeId) ?? undefined
-            void this.fleet.protocol.cancelChat(activeId, sessionId).catch(() => {})
-          }
-        }
-      }
       const remaining = this.db.all<MemberRow>(
         'SELECT * FROM muse_group_members WHERE groupId=? AND accountId!=? ORDER BY orderIndex ASC, rowid ASC',
         groupId,
         accountId,
       )
-      if (remaining.length < 2) {
+      const deletingGroup = remaining.length < 2
+      const run = this.runs.get(groupId)
+      if (run) {
+        run.controller.abort()
+        for (const activeId of run.activeProtocol) {
+          if (deletingGroup || activeId === accountId) {
+            const sessionId = run.activeProtocolSessions.get(activeId) ?? undefined
+            void this.fleet.protocol.cancelChat(activeId, sessionId).catch(() => {})
+          }
+        }
+      }
+      if (deletingGroup) {
         this.runs.delete(groupId)
         this.statuses.delete(groupId)
         this.db.run('DELETE FROM muse_group_messages WHERE groupId=?', groupId)

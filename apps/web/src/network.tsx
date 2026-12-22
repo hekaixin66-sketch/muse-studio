@@ -1026,6 +1026,7 @@ function PeerNetwork() {
           : `一键互联完成：${result.connected}/${result.totalPairs} 对已连通`,
       )
     },
+    onError: (err) => notify(err instanceof Error ? err.message : '一键互联失败'),
   })
 
   const toggleMesh = (accountId: string) => {

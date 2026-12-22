@@ -95,6 +95,12 @@ pnpm setup:python
 
 接入成功后，在账号抽屉中即可直接进行 **极速实时对话**（基于 SQLite 快照 SWR 秒开、Noise 多路复用并发通道、`vmId`/Token 复用与滑动长连接保活、200 MiB 本地媒体磁盘缓存 `data/media-cache/`、乐观发送与 `beforeSeq` 向上翻页；支持 Markdown、图片、视频 HTTP `Range` 播放、音频及沙箱 HTML 预览）、**原生连接器管理**（在「连接器」标签页查看/搜索并管理该 Muse 绑定的 Gmail、Calendar、GitHub、Notion、Slack 及自定义连接器，支持 OAuth 一键授权/重连、API Key 连接、多账号管理、Webhook 查看与断开）和查看 **VM 实时浏览器画面**。接口均输出标准 `Server-Timing` 响应头便于排查延迟。
 
+### 3.4 群聊互联：多 Muse 拉群干活 & Muse Network 原生互联
+
+点击顶部导航 **「群聊互联」** 即可切换两个工作视图：
+- **拉群干活（`/api/groups*`）**：创建 2–12 名同驱动成员的专属群聊，分配角色与顺序（内置调研/产品/内容/工程 4 套模板），支持 **并发广播**（`@单人` / `@所有人`）与 **1–3 轮接力圆桌**、附件直传、运行中一键停止（`POST /api/groups/:id/abort`）以及 `.md` 导出（`GET /api/groups/:id/export`）。真实 Protocol 账号在首次入群响应时会自动创建专用 `session.start` 会话以隔离上下文。
+- **Muse Network 原生互联（`/api/accounts/:id/protocol/peers*` & `POST /api/protocol/peers/auto-mesh`）**：对接 `muse-cli` 原生 `peers.*` Trusted Network 路由，支持单账号生成/接受邀请链接、收件箱接受/拒绝、关系代际 SAS 确认与断开连接，并支持多选 2–20 个在线 Protocol 账号一键编排全互联网格。
+
 ## 4. AI 模型配置与智能分片
 
 打开右上角 **设置 → AI 模型与常规**：

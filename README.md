@@ -46,6 +46,9 @@
   - 支持 Chrome / Edge / Chromium / Brave 独立 Profile 扫码登录与手动 Cookie 导入（无桌面 Linux VPS 自动切换 Cookie 导入模式）；
   - 跨平台加密凭据保险库（AES-256-GCM 信封加密，主密钥自动托管于 **Windows DPAPI / macOS Keychain / Linux Secret Service**，Headless 服务器支持 `keyfile (0600)` / 环境变量 / `scrypt` 口令）；
   - 抽屉内建 **极速双向多媒体对话**（SQLite 本地快照 SWR 秒开 + SSE 静默刷新 + **Noise 隧道真多路复用** + 200 MiB 媒体磁盘 LRU 缓存 + 乐观发送 + `beforeSeq` 向上翻页 + 自适应轮询 + 悬停预热；支持发送图片/文件/视频、Markdown / HTTP `Range` 视频 / 音频 / 沙箱化 HTML 预览）、**原生连接器管理（「连接器」标签页：管理该 Muse 绑定的 Gmail / Calendar / GitHub / Slack / Notion 及自定义连接器的 OAuth 授权、多账号子账号、重连、Webhook 与断开）**与 **VM 实时浏览器画面**。
+- **Muse Network 原生互联 & 多 Muse 拉群干活（「群聊互联」）**：
+  - **多 Muse 群聊协作室（「拉群干活」）**：把 2–12 位同驱动 Muse 拉进专属协作群，内置 4 套角色分工预设与接力排序，支持 **并发广播**（`@单人` / `@所有人`）与 **1–3 轮接力圆桌**（后棒自动承接前序成员产出）、多模态附件直发、实时成员状态指示、一键停止协作、真实 Protocol 账号自动 `session.start` 独立群会话，以及完整对话 `.md` 导出；
+  - **Muse Network 原生互联与舰队一键 Auto-Mesh**：打通 `muse-cli` 原生 `peers.*` Trusted Network 协议，支持查看每只 Muse 的 `muse_id`、已连 Peer、邀请收件箱、待确认请求与动态流，生成/接受邀请链接，以及多选 2–20 个真实账号一键编排全连接网格（自动检测已有连接并逐对完成邀请、接受与关系确认）。
 - **多模型 AI 支持与 Pi 风格舰队主控智能体**：
   - 内置 **OpenAI / DeepSeek / 硅基流动 / OpenRouter / 本地 Ollama（免 Key）** 预设，支持 LLM 请求自动走全局代理、模型列表拉取与连通性测试；
   - 参考 **Pi Agent** 设计：支持 **一键提示词注入中心**（单号直注 / 全舰队批量注入 / `/模板别名` 快捷触发）、**按需加载 Skills 技能库**、**SQLite 持久化会话树与任意节点分叉 (`/tree` & Fork)**、**`/compact` 上下文压缩导出**与**运行中 Steering 实时纠偏**；

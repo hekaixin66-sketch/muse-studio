@@ -17,6 +17,9 @@ import type {
   DispatchSubmitRequest,
   DispatchSubmitResponse,
   DurableEvent,
+  GroupPeerEdge,
+  GroupPeerMemberStatus,
+  GroupPeersMatrix,
   ImportMuseCookie,
   InjectPromptRequest,
   PeerAcceptInviteRequest,
@@ -116,6 +119,14 @@ function pairIsConnected(
   if (museB && peersA.has(museB)) return true
   if (museA && peersB.has(museA)) return true
   return false
+}
+
+// A single anonymous invitation cannot be attributed to every pair in a group.
+function hasPendingPeer(overview: PeerAccountOverview | undefined, other: GroupPeerMemberStatus) {
+  const matches = (id?: string, name?: string) =>
+    id ? id === other.museId : Boolean(name && (name === other.accountName || name === other.museId))
+  return overview?.inbox.some(item => matches(item.fromMuseId, item.fromName)) ||
+    overview?.requests.some(item => matches(item.peerMuseId, item.peerName))
 }
 
 function peerInviteToken(invite: PeerInvite): string | undefined {
@@ -569,15 +580,64 @@ export class Fleet {
     this.requireProtocolDriver(id)
     return this.protocol.disconnectPeer(id, input)
   }
-  async autoMeshPeers(accountIds: string[]): Promise<PeerAutoMeshResponse> {
-    const unique = [...new Set(accountIds.map((item) => item.trim()).filter(Boolean))]
-    if (unique.length < 2) throw new Error('请至少选择 2 个 Protocol 账号进行一键互联')
-    if (unique.length > 20) throw new Error('一键互联最多选择 20 个账号')
-    const accounts = unique.map((id) => {
-      const account = this.registry.get(id)
-      if (account.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
-      return account
+  async groupPeersMatrix(
+    groupId: string,
+    rows: { accountId: string; museId: string | null }[],
+  ): Promise<GroupPeersMatrix> {
+    const accounts = rows.map(row => this.registry.get(row.accountId))
+    const { overviews, overviewErrors } = await this.readPeerOverviews(accounts)
+    const members: GroupPeerMemberStatus[] = accounts.map((account, index) => {
+      const { accountId, name, connection } = account
+      const status = overviews.get(accountId)?.status
+      const failed = overviewErrors.has(accountId)
+      return {
+        accountId,
+        accountName: name,
+        connection,
+        museId: status?.museId ?? rows[index].museId,
+        supported: status?.supported ?? false,
+        availability: status?.availability ?? (failed ? 'error' : 'offline'),
+        peerCount: status?.peerCount ?? 0,
+        pendingCount: (status?.inboxCount ?? 0) + (status?.requestCount ?? 0),
+        // Never return bridge errors or invitations, which may contain credentials.
+        error: failed ? '读取 Muse Network 状态失败' : null,
+      }
     })
+    const edges: GroupPeerEdge[] = []
+    for (const [index, a] of members.entries()) {
+      for (const b of members.slice(index + 1)) {
+        const ovA = overviews.get(a.accountId)
+        const ovB = overviews.get(b.accountId)
+        let status: GroupPeerEdge['status']
+        if (a.connection !== 'online' || b.connection !== 'online') status = 'offline'
+        else if (a.error || b.error) status = 'error'
+        else if (!a.supported || !b.supported) status = 'unsupported'
+        else if (pairIsConnected(ovA, ovB, a.museId, b.museId)) status = 'connected'
+        else if (hasPendingPeer(ovA, b) || hasPendingPeer(ovB, a)) status = 'pending'
+        else status = 'disconnected'
+        edges.push({
+          accountAId: a.accountId,
+          accountAName: a.accountName,
+          museAId: a.museId,
+          accountBId: b.accountId,
+          accountBName: b.accountName,
+          museBId: b.museId,
+          status,
+        })
+      }
+    }
+    return {
+      groupId,
+      driver: 'protocol',
+      members,
+      edges,
+      connectedPairs: edges.filter(edge => edge.status === 'connected').length,
+      totalPairs: edges.length,
+      syncedAt: now(),
+    }
+  }
+
+  private async readPeerOverviews(accounts: Account[]) {
     const overviews = new Map<string, PeerAccountOverview>()
     const overviewErrors = new Map<string, string>()
     await Promise.all(
@@ -594,6 +654,19 @@ export class Fleet {
           }
         }),
     )
+    return { overviews, overviewErrors }
+  }
+
+  async autoMeshPeers(accountIds: string[]): Promise<PeerAutoMeshResponse> {
+    const unique = [...new Set(accountIds.map((item) => item.trim()).filter(Boolean))]
+    if (unique.length < 2) throw new Error('请至少选择 2 个 Protocol 账号进行一键互联')
+    if (unique.length > 20) throw new Error('一键互联最多选择 20 个账号')
+    const accounts = unique.map((id) => {
+      const account = this.registry.get(id)
+      if (account.driver !== 'protocol') throw new Error('仅 Protocol 驱动支持此操作')
+      return account
+    })
+    const { overviews, overviewErrors } = await this.readPeerOverviews(accounts)
     const pairs: PeerAutoMeshPairResult[] = []
     for (let i = 0; i < accounts.length; i++) {
       for (let j = i + 1; j < accounts.length; j++) {

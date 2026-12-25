@@ -1052,10 +1052,28 @@ export const GroupMember = z.object({
 })
 export type GroupMember = z.infer<typeof GroupMember>
 
+export const GroupRunProgress = z.object({
+  runId: id,
+  mode: GroupMode,
+  rounds: z.number().int().min(1).max(3),
+  currentRound: z.number().int().min(1).max(3),
+  targetAccountIds: z.array(id),
+  completed: count,
+  failed: count,
+  totalTurns: count,
+  startedAt: stamp,
+})
+export type GroupRunProgress = z.infer<typeof GroupRunProgress>
+
 export const MuseGroup = z.object({
   id,
   name: z.string(),
   description: z.string(),
+  rules: z.string().default(''),
+  pinned: z.boolean().default(false),
+  archivedAt: stamp.nullable().default(null),
+  historyLimit: z.number().int().min(0).max(30).default(8),
+  runProgress: GroupRunProgress.nullable().optional(),
   driver: DriverKind,
   mode: GroupMode,
   maxRounds: z.number().int().min(1).max(3),
@@ -1080,6 +1098,7 @@ export const GroupMessage = z.object({
   mentions: z.array(z.string()),
   round: z.number().int().nonnegative(),
   runId: z.string().nullable(),
+  retryOf: z.string().nullable().optional(),
   attachments: z.array(UploadedAttachment).optional(),
   status: z.enum(['completed', 'pending', 'failed']),
   latencyMs: z.number().nullable().optional(),
@@ -1094,6 +1113,8 @@ export const GroupMemberInput = z.object({
 export type GroupMemberInput = z.infer<typeof GroupMemberInput>
 
 export const CreateMuseGroupRequest = z.object({
+  rules: z.string().trim().max(2000).optional(),
+  historyLimit: z.number().int().min(0).max(30).optional(),
   name: z.string().trim().min(1).max(60),
   description: z.string().trim().max(240).optional(),
   mode: GroupMode.optional(),
@@ -1103,6 +1124,10 @@ export const CreateMuseGroupRequest = z.object({
 export type CreateMuseGroupRequest = z.infer<typeof CreateMuseGroupRequest>
 
 export const UpdateMuseGroupRequest = z.object({
+  rules: z.string().trim().max(2000).optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+  historyLimit: z.number().int().min(0).max(30).optional(),
   name: z.string().trim().min(1).max(60).optional(),
   description: z.string().trim().max(240).optional(),
   mode: GroupMode.optional(),
@@ -1110,6 +1135,63 @@ export const UpdateMuseGroupRequest = z.object({
   members: z.array(GroupMemberInput).min(2).max(12).optional(),
 })
 export type UpdateMuseGroupRequest = z.infer<typeof UpdateMuseGroupRequest>
+
+export const CloneMuseGroupRequest = z.object({
+  name: z.string().trim().min(1).max(60).optional(),
+})
+export type CloneMuseGroupRequest = z.infer<typeof CloneMuseGroupRequest>
+
+export const ResetGroupSessionsRequest = z.object({
+  scope: z.enum(['all', 'member']).default('all'),
+  accountId: id.optional(),
+})
+export type ResetGroupSessionsRequest = z.infer<typeof ResetGroupSessionsRequest>
+
+export const GroupPeerEdgeStatus = z.enum([
+  'connected',
+  'disconnected',
+  'pending',
+  'offline',
+  'unsupported',
+  'error',
+])
+export type GroupPeerEdgeStatus = z.infer<typeof GroupPeerEdgeStatus>
+
+export const GroupPeerMemberStatus = z.object({
+  accountId: id,
+  accountName: z.string(),
+  connection: ConnectionState,
+  museId: z.string().nullable(),
+  supported: z.boolean(),
+  availability: z.string(),
+  peerCount: count,
+  pendingCount: count,
+  error: z.string().nullable().optional(),
+})
+export type GroupPeerMemberStatus = z.infer<typeof GroupPeerMemberStatus>
+
+export const GroupPeerEdge = z.object({
+  accountAId: id,
+  accountAName: z.string(),
+  museAId: z.string().nullable(),
+  accountBId: id,
+  accountBName: z.string(),
+  museBId: z.string().nullable(),
+  status: GroupPeerEdgeStatus,
+  detail: z.string().optional(),
+})
+export type GroupPeerEdge = z.infer<typeof GroupPeerEdge>
+
+export const GroupPeersMatrix = z.object({
+  groupId: id,
+  driver: DriverKind,
+  members: z.array(GroupPeerMemberStatus),
+  edges: z.array(GroupPeerEdge),
+  connectedPairs: count,
+  totalPairs: count,
+  syncedAt: stamp,
+})
+export type GroupPeersMatrix = z.infer<typeof GroupPeersMatrix>
 
 export const SendGroupMessageRequest = z
   .object({

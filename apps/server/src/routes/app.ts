@@ -7,6 +7,7 @@ import {
   AccountProxyUpdate,
   ChatRequest,
   ClashSubscriptionParseRequest,
+  CloneMuseGroupRequest,
   ConfirmBatch,
   ConnectorBatchTokensRequest,
   ConnectorHeartbeatRequest,
@@ -37,6 +38,7 @@ import {
   ProtocolConnectorReconnectRequest,
   ProtocolCustomConnectorRegisterRequest,
   ProtocolSendChat,
+  ResetGroupSessionsRequest,
   ProxyTestRequest,
   SendGroupMessageRequest,
   StartBrowserLogin,
@@ -96,8 +98,15 @@ const connectorItemParams = z.object({
 })
 const cancelConnectorBody = z.object({ taskId: z.string().trim().min(1).max(128).optional() })
 const groupMessagesQuery = z.object({
-  limit: z.coerce.number().int().positive().max(1000).optional().catch(undefined),
+  limit: z.coerce.number().int().positive().max(1000).optional(),
+  beforeSeq: z.coerce.number().int().nonnegative().safe().optional(),
+  afterSeq: z.coerce.number().int().nonnegative().safe().optional(),
+  q: z.string().trim().max(8000).optional(),
+  accountId: key.shape.id.optional(),
+  round: z.coerce.number().int().min(0).max(3).optional(),
 })
+const groupMessageParams = key.extend({ messageId: key.shape.id })
+const clearGroupQuery = z.object({ resetSessions: z.enum(['true', 'false']).optional() })
 const peerInboxParams = z.object({
   id: z.string().min(1).max(128),
   deliveryId: z.string().min(1).max(256),
@@ -116,6 +125,7 @@ const notFoundErrors = new Set([
   '技能不存在',
   '主控会话不存在',
   '群聊不存在',
+  '群聊消息不存在',
 ])
 const safeErrors = new Set([
   '提示词模板短名已被使用',
@@ -194,6 +204,13 @@ const safeErrors = new Set([
   '群聊最多支持 12 名成员',
   '群聊成员必须来自同一种接入驱动，不能混拉 mock / protocol / connector',
   '该群聊正在协同运行中，请稍候完成或先停止当前协作',
+  '该群聊正在协同运行中，请先停止当前协作',
+  '群聊已归档，请先恢复',
+  '请选择该群聊中的成员',
+  '只能重试失败的 Muse 回复',
+  '该回复的发送者已不在群聊中',
+  '未找到对应的用户消息，无法重试',
+  '群内在线 Protocol 账号不足 2 个，无法一键互联',
   '未找到被提及的群成员',
   '请至少选择 2 个 Protocol 账号进行一键互联',
   '一键互联最多选择 20 个账号',
@@ -278,7 +295,7 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
         /^\/api\/accounts\/[^/]+\/protocol\/connectors\/[^/]+\/(?:connect|reconnect|disconnect)(?:\?|$)/.test(
           req.url,
         ) ||
-        /^\/api\/groups\/[^/]+\/abort(?:\?|$)/.test(req.url) ||
+        /^\/api\/groups\/[^/]+\/(?:abort|clone|sessions\/reset|messages\/[^/]+\/retry|auto-mesh)(?:\?|$)/.test(req.url) ||
         /^\/api\/accounts\/[^/]+\/protocol\/peers\/(?:invite|accept-invite|disconnect)(?:\?|$)/.test(
           req.url,
         ) ||
@@ -540,10 +557,27 @@ export async function createApp(options: Options & { serveWeb?: boolean }) {
     ),
   )
   app.delete('/api/groups/:id', (req) => fleet.groups.deleteGroup(key.parse(req.params).id))
+  app.post('/api/groups/:id/clone', (req) =>
+    fleet.groups.cloneGroup(key.parse(req.params).id, CloneMuseGroupRequest.parse(req.body ?? {})),
+  )
+  app.post('/api/groups/:id/sessions/reset', (req) =>
+    fleet.groups.resetSessions(key.parse(req.params).id, ResetGroupSessionsRequest.parse(req.body ?? {})),
+  )
+  app.get('/api/groups/:id/peers', (req) => fleet.groups.getGroupPeersMatrix(key.parse(req.params).id))
+  app.post('/api/groups/:id/auto-mesh', (req) => fleet.groups.autoMeshGroupPeers(key.parse(req.params).id))
+  app.post('/api/groups/:id/messages/:messageId/retry', (req) => {
+    const { id, messageId } = groupMessageParams.parse(req.params)
+    return fleet.groups.retryMessage(id, messageId)
+  })
+  app.delete('/api/groups/:id/messages', (req) =>
+    fleet.groups.clearMessages(key.parse(req.params).id, {
+      resetSessions: clearGroupQuery.parse(req.query ?? {}).resetSessions === 'true',
+    }),
+  )
   app.get('/api/groups/:id/messages', (req) =>
     fleet.groups.listMessages(
       key.parse(req.params).id,
-      groupMessagesQuery.parse(req.query ?? {}).limit,
+      groupMessagesQuery.parse(req.query ?? {}),
     ),
   )
   app.post('/api/groups/:id/messages', (req) =>

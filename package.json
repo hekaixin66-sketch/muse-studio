@@ -1,6 +1,6 @@
 {
   "name": "muse-fleet-manager",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Local lightweight control plane, 60fps monochrome ACG office dashboard, AI orchestrator & MCP server for managing 50+ Meta Muse (muse.ai) personal AI agents.",
   "homepage": "https://github.com/hekaixin66-sketch/muse-studio",
   "repository": {
@@ -22,6 +22,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @muse/server test",
     "test:ui": "node apps/web/smoke.mjs && node apps/web/smoke.mjs --vite",
+    "test:groups-ui": "node apps/web/groups-smoke.mjs && node apps/web/groups-smoke.mjs --vite",
     "pilot": "tsx --conditions=development apps/server/src/pilot/cli.ts",
     "stress": "tsx --conditions=development apps/server/src/pilot/cli.ts stress 50",
     "verify": "pnpm typecheck && pnpm build && pnpm test && pnpm stress",

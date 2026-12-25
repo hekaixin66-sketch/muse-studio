@@ -766,9 +766,89 @@ try {
     writes.some((w) => w.method === 'GET' && w.url.endsWith('/groups/' + groupCId + '/peers')),
     'opening network tab must fetch the peers matrix',
   )
-  await panel()
-    .getByRole('button', { name: /一键群内 Auto-Mesh/ })
-    .click()
+  // Unauthenticated Protocol accounts are offline → Auto-Mesh button is guarded off.
+  const meshBtn = panel().getByRole('button', { name: /一键群内 Auto-Mesh/ })
+  assert.equal(await meshBtn.isDisabled(), true, 'auto-mesh disabled when < 2 members are online')
+
+  // Simulate 2 online Protocol members + Auto-Mesh response to verify full UI result rendering.
+  await page.route('**/api/groups/' + groupCId + '/peers', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        groupId: groupCId,
+        driver: 'protocol',
+        members: [
+          {
+            accountId: protoA.accountId,
+            accountName: 'Proto A',
+            connection: 'online',
+            museId: 'muse-a',
+            supported: true,
+            availability: 'available',
+            peerCount: 0,
+            pendingCount: 0,
+          },
+          {
+            accountId: protoB.accountId,
+            accountName: 'Proto B',
+            connection: 'online',
+            museId: 'muse-b',
+            supported: true,
+            availability: 'available',
+            peerCount: 0,
+            pendingCount: 0,
+          },
+        ],
+        edges: [
+          {
+            accountAId: protoA.accountId,
+            accountAName: 'Proto A',
+            museAId: 'muse-a',
+            accountBId: protoB.accountId,
+            accountBName: 'Proto B',
+            museBId: 'muse-b',
+            status: 'disconnected',
+          },
+        ],
+        connectedPairs: 0,
+        totalPairs: 1,
+        syncedAt: new Date().toISOString(),
+      }),
+    }),
+  )
+  await page.route('**/api/groups/' + groupCId + '/auto-mesh', (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        totalPairs: 1,
+        connected: 1,
+        pending: 0,
+        failed: 0,
+        pairs: [
+          {
+            accountAId: protoA.accountId,
+            accountAName: 'Proto A',
+            museAId: 'muse-a',
+            accountBId: protoB.accountId,
+            accountBName: 'Proto B',
+            museBId: 'muse-b',
+            status: 'connected',
+            message: '已自动完成邀请、接受与关系确认，互联已生效',
+          },
+        ],
+        generatedAt: new Date().toISOString(),
+      }),
+    }),
+  )
+  await panel().getByRole('button', { name: '刷新', exact: true }).click()
+  await page.waitForFunction(() => {
+    const btn = document.querySelector('#group-admin-panel .ga-note-actions button')
+    return btn && !btn.hasAttribute('disabled')
+  })
+  await meshBtn.click()
   await panel().locator('.net-mesh-result').waitFor({ timeout: 20000 })
   const meshText = await panel().locator('.net-mesh-result').innerText()
   assert.ok(meshText.includes('配对总数') && meshText.includes('已连通'))
@@ -776,6 +856,8 @@ try {
     writes.some((w) => w.method === 'POST' && w.url.endsWith('/groups/' + groupCId + '/auto-mesh')),
     'in-group auto-mesh endpoint not called',
   )
+  await page.unroute('**/api/groups/' + groupCId + '/peers')
+  await page.unroute('**/api/groups/' + groupCId + '/auto-mesh')
   await panel().getByRole('button', { name: '在互联页打开' }).click()
   await page.getByRole('heading', { name: 'Muse Network 互联', exact: true }).waitFor()
   await visible('NATIVE PEER MESH // AUTO-MESH')

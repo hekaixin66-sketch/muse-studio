@@ -140,13 +140,21 @@ function App() {
       if (event.type === 'group_update') {
         // Multi-Muse group chat & collaborative run progress:
         // refresh the group list, that group's detail (runProgress / member status)
-        // and message stream immediately; drop caches when the group is deleted.
-        void client.invalidateQueries({ queryKey: ['groups'] })
+        // and message stream immediately; drop caches safely when deleted without
+        // triggering a 404 refetch on an observer that is about to unmount.
         if (event.kind === 'deleted') {
-          client.removeQueries({ queryKey: ['group-messages', event.groupId] })
-          client.removeQueries({ queryKey: ['group', event.groupId] })
-          client.removeQueries({ queryKey: ['group-peers', event.groupId] })
+          client.setQueryData<Array<{ id: string }>>(['groups'], (prev) =>
+            Array.isArray(prev) ? prev.filter((g) => g.id !== event.groupId) : prev,
+          )
+          void client.cancelQueries({ queryKey: ['group-messages', event.groupId] })
+          void client.cancelQueries({ queryKey: ['group', event.groupId] })
+          void client.cancelQueries({ queryKey: ['group-peers', event.groupId] })
+          client.removeQueries({ queryKey: ['group-messages', event.groupId], type: 'inactive' })
+          client.removeQueries({ queryKey: ['group', event.groupId], type: 'inactive' })
+          client.removeQueries({ queryKey: ['group-peers', event.groupId], type: 'inactive' })
+          void client.invalidateQueries({ queryKey: ['groups'] })
         } else {
+          void client.invalidateQueries({ queryKey: ['groups'] })
           void client.invalidateQueries({ queryKey: ['group', event.groupId] })
           void client.invalidateQueries({ queryKey: ['group-messages', event.groupId] })
         }

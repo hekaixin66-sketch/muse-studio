@@ -207,9 +207,12 @@ export function Groups({
     mutationFn: (id: string) => deleteGroup(id),
     onSuccess: (_, id) => {
       const target = groups.find((group) => group.id === id)
-      client.removeQueries({ queryKey: groupKeys.one(id) })
-      client.removeQueries({ queryKey: groupKeys.messages(id) })
-      client.removeQueries({ queryKey: groupKeys.peers(id) })
+      void client.cancelQueries({ queryKey: groupKeys.one(id) })
+      void client.cancelQueries({ queryKey: groupKeys.messages(id) })
+      void client.cancelQueries({ queryKey: groupKeys.peers(id) })
+      client.setQueryData<PhaseIGroup[]>(groupKeys.all, (prev) =>
+        Array.isArray(prev) ? prev.filter((item) => item.id !== id) : prev,
+      )
       setDrafts((prev) => {
         if (!(id in prev)) return prev
         const next = { ...prev }
@@ -222,6 +225,11 @@ export function Groups({
         setActiveId('')
         setView('console')
       }
+      queueMicrotask(() => {
+        client.removeQueries({ queryKey: groupKeys.one(id), type: 'inactive' })
+        client.removeQueries({ queryKey: groupKeys.messages(id), type: 'inactive' })
+        client.removeQueries({ queryKey: groupKeys.peers(id), type: 'inactive' })
+      })
       void client.invalidateQueries({ queryKey: groupKeys.all })
       notify(`群聊「${target?.name ?? id.slice(0, 8)}」已删除`)
     },

@@ -95,11 +95,14 @@ pnpm setup:python
 
 接入成功后，在账号抽屉中即可直接进行 **极速实时对话**（基于 SQLite 快照 SWR 秒开、Noise 多路复用并发通道、`vmId`/Token 复用与滑动长连接保活、200 MiB 本地媒体磁盘缓存 `data/media-cache/`、乐观发送与 `beforeSeq` 向上翻页；支持 Markdown、图片、视频 HTTP `Range` 播放、音频及沙箱 HTML 预览）、**原生连接器管理**（在「连接器」标签页查看/搜索并管理该 Muse 绑定的 Gmail、Calendar、GitHub、Notion、Slack 及自定义连接器，支持 OAuth 一键授权/重连、API Key 连接、多账号管理、Webhook 查看与断开）和查看 **VM 实时浏览器画面**。接口均输出标准 `Server-Timing` 响应头便于排查延迟。
 
-### 3.4 群聊互联：多 Muse 拉群干活 & Muse Network 原生互联
+### 3.4 群聊管理中心（「05 群聊」）与原生互联（「06 互联」）
 
-点击顶部导航 **「群聊互联」** 即可切换两个工作视图：
-- **拉群干活（`/api/groups*`）**：创建 2–12 名同驱动成员的专属群聊，分配角色与顺序（内置调研/产品/内容/工程 4 套模板），支持 **并发广播**（`@单人` / `@所有人`）与 **1–3 轮接力圆桌**、附件直传、运行中一键停止（`POST /api/groups/:id/abort`）以及 `.md` 导出（`GET /api/groups/:id/export`）。真实 Protocol 账号在首次入群响应时会自动创建专用 `session.start` 会话以隔离上下文。
-- **Muse Network 原生互联（`/api/accounts/:id/protocol/peers*` & `POST /api/protocol/peers/auto-mesh`）**：对接 `muse-cli` 原生 `peers.*` Trusted Network 路由，支持单账号生成/接受邀请链接、收件箱接受/拒绝、关系代际 SAS 确认与断开连接，并支持多选 2–20 个在线 Protocol 账号一键编排全互联网格。
+顶部导航将 **「群聊」** 与 **「互联」** 拆分为两个独立一级工作台：
+- **群聊管理台与协作室（`/api/groups*`）**：
+  - 管理台支持关键词搜索、全部/运行中/已归档与驱动筛选、置顶（`PIN`）、克隆（`POST /api/groups/:id/clone`）、归档/恢复、卡片与列表切换；也可在 **舰队墙** 多选 2–12 个同驱动账号直接点击「拉群协作」，或在 **`Cmd/Ctrl+K` 命令面板** 搜索群聊直达；
+  - 协作室提供实时进度条、轮次聚焦、思考占位行、输入框 `@` 补全、失败回复重试（`POST /api/groups/:id/messages/:messageId/retry`）、停止协作（`POST /api/groups/:id/abort`）与 `.md` 导出；
+  - 右侧可折叠 **「群管理面板」** 分三个独立保存域：**成员**（实时增删改角色调序、查看/重置 Protocol `remoteSessionId`：`POST /api/groups/:id/sessions/reset`）、**设置**（名称/简介/群规 `rules`/默认模式与轮次/上下文窗口 `historyLimit`，以及归档/清空历史 `DELETE /api/groups/:id/messages`/删除）、**网络**（Protocol 群按需加载成员互联矩阵 `GET /api/groups/:id/peers` 与群内一键 Auto-Mesh `POST /api/groups/:id/auto-mesh`）。
+- **Muse Network 原生互联（`/api/accounts/:id/protocol/peers*` & `POST /api/protocol/peers/auto-mesh`）**：独立一级页，对接 `muse-cli` 原生 `peers.*` Trusted Network 路由，支持单账号生成/接受邀请链接、收件箱接受/拒绝、关系代际 SAS 确认与断开连接，并支持多选 2–20 个在线 Protocol 账号一键编排全互联网格。
 
 ## 4. AI 模型配置与智能分片
 

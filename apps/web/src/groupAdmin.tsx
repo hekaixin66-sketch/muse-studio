@@ -1301,13 +1301,21 @@ function SettingsTab({
     onBeginDelete(group.id)
     try {
       await deleteGroup(group.id)
-      client.removeQueries({ queryKey: groupKeys.one(group.id) })
-      client.removeQueries({ queryKey: groupKeys.messages(group.id) })
-      client.removeQueries({ queryKey: groupKeys.peers(group.id) })
-      await client.invalidateQueries({ queryKey: groupKeys.all })
-      notify('群聊已删除')
+      void client.cancelQueries({ queryKey: groupKeys.one(group.id) })
+      void client.cancelQueries({ queryKey: groupKeys.messages(group.id) })
+      void client.cancelQueries({ queryKey: groupKeys.peers(group.id) })
+      client.setQueryData<PhaseIGroup[]>(groupKeys.all, (prev) =>
+        Array.isArray(prev) ? prev.filter((item) => item.id !== group.id) : prev,
+      )
       setConfirmDelete(false)
       onDeleted()
+      queueMicrotask(() => {
+        client.removeQueries({ queryKey: groupKeys.one(group.id), type: 'inactive' })
+        client.removeQueries({ queryKey: groupKeys.messages(group.id), type: 'inactive' })
+        client.removeQueries({ queryKey: groupKeys.peers(group.id), type: 'inactive' })
+      })
+      void client.invalidateQueries({ queryKey: groupKeys.all })
+      notify('群聊已删除')
     } catch (err) {
       notify(err instanceof Error ? err.message : '删除群聊失败')
       setDeleting(false)
@@ -1510,9 +1518,14 @@ function NetworkTab({ group, notify }: { group: PhaseIGroup; notify: (message: s
           : `群内 Auto-Mesh 完成：${result.connected}/${result.totalPairs} 对已连通`,
       )
     },
+    onError: (err) => notify(err instanceof Error ? err.message : '群内 Auto-Mesh 失败'),
   })
   const matrix = matrixQuery.data
   const memberIds = sortedMembers(group).map((member) => member.accountId)
+  const onlineCount = matrix
+    ? matrix.members.filter((member) => member.connection === 'online').length
+    : group.members.length
+  const canAutoMesh = group.members.length >= 2 && onlineCount >= 2
 
   return (
     <div className="ga-tab-body ga-network">
@@ -1531,11 +1544,14 @@ function NetworkTab({ group, notify }: { group: PhaseIGroup; notify: (message: s
         <button
           type="button"
           className="tiny-btn primary-mini"
-          disabled={meshMutation.isPending || group.members.length < 2}
+          disabled={meshMutation.isPending || !canAutoMesh}
+          title={!canAutoMesh ? '群内在线 Protocol 账号不足 2 个，无法一键互联' : undefined}
           onClick={() => meshMutation.mutate()}
         >
           <UiIcon icon="lucide:zap" size={12} />{' '}
-          {meshMutation.isPending ? '正在编排互联…' : `一键群内 Auto-Mesh (${group.members.length})`}
+          {meshMutation.isPending
+            ? '正在编排互联…'
+            : `一键群内 Auto-Mesh (${matrix ? `${onlineCount}/${group.members.length} 在线` : group.members.length})`}
         </button>
         <button
           type="button"

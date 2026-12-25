@@ -4,6 +4,27 @@ All notable changes to **Muse Fleet Manager (`MUSE // Fleet Studio`)** will be d
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] - 2026-12-25
+
+### Added & Improved
+- **Phase I — Standalone Group Chat Management Center & Collaboration Studio（「群聊」独立一级页面 + 群聊管理台 + 独立「互联」页）**:
+  - **7-Tab Top Navigation & Modular Split (`apps/web/src/main.tsx`, `common.tsx`, `groups.tsx`, `groupRoom.tsx`, `groupAdmin.tsx`, `groupModel.ts`, `peers.tsx`, `networkShared.css`, `groups.css`, `peers.css`)**:
+    - Separated **「05 群聊」** and **「06 互联」** into independent top-level pages while refactoring page state to semantic `PageId` and preserving **「07 审批箱」** as the final `<nav>` button (single-row header at `1280×800`, zero horizontal overflow at `390×844`).
+    - Replaced the monolithic `network.tsx` with cleanly separated Group Chat and Native Muse Network modules + CSS layers.
+    - Added cross-page entry points: Fleet Wall multi-select **「拉群协作」** button (2–12 same-driver guard -> pre-filled creation modal) and Command Palette (`Cmd/Ctrl+K`) live **「群聊」** search section & quick actions.
+  - **Group Management Console（「群聊管理台」）**:
+    - Flat KPI strip (active groups / running / member seats / cumulative messages, excluding archived), keyword search (name / description / member / role), status pills (`全部` / `运行中` / `已归档`), driver filter, sort (`置顶优先` / `最近活跃` / `名称` / `消息数`), and Card / Table view toggle.
+    - Full lifecycle actions: Pin (`PIN`), Clone (`POST /api/groups/:id/clone`), Archive / Restore, Edit, and confirmed Delete.
+  - **Immersive Collab Room & Collapsible Right-Side 「群管理面板」**:
+    - Real-time **Run Progress Bar** (`runProgress`), relay **Round Focus Bar** (`全部 | 第 N 轮`), **Ghost Thinking Rows**, bottom-proximity smart auto-scroll (`↓ 有新消息`), inline **`@` Autocomplete Popover** (keyboard + IME composing safe, synced with member chips), keyword message filter, failed reply **Copy Error / Retry** (`retryOf` badge), disabled send during active runs (preserving editable drafts), and read-only restore banner for archived groups.
+    - Right-side **「群管理面板」** (`≥1200px` push sidebar / `<1200px` overlay drawer / `<768px` full sheet) with 3 independent tabs:
+      - **成员 Tab**: Live add/remove same-driver members (2–12), role dropdown + 4 presets, up/down reorder, Protocol `remoteSessionId`/`museId` inspection & 1-click **Reset Session** (`member` / `all`), with explicit abort confirmation if changed mid-run.
+      - **设置 Tab**: Edit name, description (clearable), **Group Rules (`rules`, ≤2000 chars)** injected into every turn prompt and `.md` export, default mode/rounds, and context window (`historyLimit`, `0–30`) — isolated from `members` so edits never interrupt active runs — plus Danger Zone (Archive/Restore, **Clear Messages** with optional Protocol session reset, Delete).
+      - **网络 Tab** (Protocol groups, lazily loaded): Clarifies that Native Muse Network is optional for group chat, displays member `museId`/online status & pairwise peer connectivity matrix (`GET /api/groups/:id/peers`), **1-click In-Group Auto-Mesh** (`POST /api/groups/:id/auto-mesh`), and deep-link to 「互联」 with members pre-selected.
+  - **Backend Migration, Guards & Concurrency Hardening (`packages/shared/src/index.ts`, `apps/server/src/core/groups.ts`, `fleet.ts`, `routes/app.ts`)**:
+    - Idempotent SQLite column migration (`rules`, `pinned`, `archivedAt`, `historyLimit`, `nextSeq`, `retryOf`) preserving v0.8.0 databases without touching `db/schema.ts`.
+    - Fixed prompt history duplication (excluding current user message & failed turns), added `runId` fencing against stale writes after abort/edits, fixed `abortGroupRun` POST body bug, prevented deleted-group 404 refetches on active observers, and added 8 new Phase I server integration tests (`apps/server/test/phase_i_groups_management.test.ts`, **94/94** passing) + full Playwright E2E `apps/web/groups-smoke.mjs` (`pnpm test:groups-ui`).
+
 ## [0.8.0] - 2026-12-22
 
 ### Added

@@ -11,6 +11,7 @@ import type {
 } from '@muse/shared'
 import { UiIcon } from './icons'
 import { MuseAvatar, getMuseMood, moodMeta, type MuseMood } from './MuseAvatar'
+import type { GroupsIntent, NetworkIntent, NewGroupSeed } from './api'
 
 export { UiIcon, MuseAvatar, getMuseMood, moodMeta }
 export type { MuseMood }
@@ -114,6 +115,32 @@ export type FleetFilter = {
   mood?: MuseMood | ''
 }
 
+/** Clipboard helper with legacy fallback, shared by peers / group admin / room. */
+export async function copyToClipboard(text: string, notify: (message: string) => void, success: string) {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      notify(success)
+      return
+    }
+  } catch {
+    // Fall through to legacy copy path.
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = document.execCommand('copy')
+    area.remove()
+    notify(ok ? success : '复制失败，请手动复制')
+  } catch {
+    notify('复制失败，请手动复制')
+  }
+}
+
 export const Context = createContext<{
   accounts: Account[]
   settings?: Settings
@@ -131,6 +158,9 @@ export const Context = createContext<{
   openApprovals: () => void
   openToday: () => void
   openOverview: () => void
+  openGroups: (intent?: Omit<GroupsIntent, 'nonce'>) => void
+  openNewGroup: (seed?: NewGroupSeed) => void
+  openNetwork: (opts?: Omit<NetworkIntent, 'nonce'>) => void
   openNewBatch: (draft?: BatchDraft) => void
   openNewAccount: () => void
   openCommand: () => void
@@ -585,16 +615,24 @@ export function TaskDetail({ taskId, close }: { taskId: string; close: () => voi
               className="well space-y-2"
               style={{ borderColor: 'var(--danger-border)', background: 'var(--danger-bg)' }}
             >
-              <div className="flex items-center gap-1.5 text-xs font-semibold" style={{ color: 'var(--danger)' }}>
+              <div
+                className="flex items-center gap-1.5 text-xs font-semibold"
+                style={{ color: 'var(--danger)' }}
+              >
                 <UiIcon icon="lucide:alert-octagon" size={14} />
                 投递结果未确认（为防止重复执行已暂停自动重试）
               </div>
               <small className="block">
-                请先在目标 Muse 会话中核查是否收到该指令。仅在确认远端确实未收到时，点击下方按钮沿用原幂等键重新排队。
+                请先在目标 Muse
+                会话中核查是否收到该指令。仅在确认远端确实未收到时，点击下方按钮沿用原幂等键重新排队。
               </small>
               <button
                 className="tiny-btn"
-                style={{ color: 'var(--danger)', borderColor: 'var(--danger-border)', background: 'var(--danger-bg)' }}
+                style={{
+                  color: 'var(--danger)',
+                  borderColor: 'var(--danger-border)',
+                  background: 'var(--danger-bg)',
+                }}
                 disabled={confirmAbsent.isPending}
                 onClick={() => confirmAbsent.mutate()}
               >
@@ -622,7 +660,9 @@ export function TaskDetail({ taskId, close }: { taskId: string; close: () => voi
                       {a.name}
                     </div>
                     <small className="block break-all mt-0.5">{a.path}</small>
-                    <small className="block break-all font-mono text-[11px]">SHA-256 · {a.checksum}</small>
+                    <small className="block break-all font-mono text-[11px]">
+                      SHA-256 · {a.checksum}
+                    </small>
                   </div>
                 ))}
               </div>

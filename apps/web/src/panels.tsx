@@ -41,6 +41,8 @@ import {
   useFleet,
   type BatchDraft,
 } from './common'
+import { listGroups, type PhaseIGroup } from './api'
+import { DRIVER_META, groupKeys, groupSearchHaystack } from './groupModel'
 
 export function Preview({ plan, done }: { plan: BatchPreview; done?: () => void }) {
   const { accounts, openBatch, now } = useFleet()
@@ -1173,10 +1175,18 @@ export function CommandPalette({ close }: { close: () => void }) {
     openBatches,
     openToday,
     openApprovals,
+    openGroups,
+    openNewGroup,
+    openNetwork,
     openNewBatch,
     openNewAccount,
   } = useFleet()
   const { data: batches = [] } = useData<BatchPreview[]>('batches')
+  const { data: groupList = [] } = useQuery<PhaseIGroup[]>({
+    queryKey: groupKeys.all,
+    queryFn: listGroups,
+    staleTime: 4000,
+  })
   const [query, setQuery] = useState('')
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -1196,6 +1206,9 @@ export function CommandPalette({ close }: { close: () => void }) {
       [
         { label: '新建批次任务', icon: 'lucide:plus', run: () => openNewBatch() },
         { label: '新增 Muse 账号', icon: 'lucide:user-plus', run: () => openNewAccount() },
+        { label: '打开 群聊管理台', icon: 'lucide:users', run: () => openGroups() },
+        { label: '新建群聊', icon: 'lucide:message-circle', run: () => openNewGroup() },
+        { label: '打开 Muse Network 互联', icon: 'lucide:network', run: () => openNetwork() },
         { label: '切换到 运行总览', icon: 'lucide:gauge', run: () => openOverview() },
         { label: '切换到 舰队名册', icon: 'lucide:layout-grid', run: () => openFleet() },
         { label: '切换到 批次任务', icon: 'lucide:kanban', run: () => openBatches() },
@@ -1203,6 +1216,15 @@ export function CommandPalette({ close }: { close: () => void }) {
         { label: '切换到 审批收件箱', icon: 'lucide:shield-check', run: () => openApprovals() },
       ].filter((a) => !q || a.label.toLowerCase().includes(q)),
     [q],
+  )
+
+  const matchedGroups = useMemo(
+    () =>
+      groupList
+        .filter((g) => !q || groupSearchHaystack(g).includes(q))
+        .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)))
+        .slice(0, 6),
+    [groupList, q],
   )
 
   const groups = useMemo(
@@ -1262,6 +1284,30 @@ export function CommandPalette({ close }: { close: () => void }) {
                 >
                   <UiIcon icon={a.icon} size={14} />
                   <span>{a.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {matchedGroups.length > 0 && (
+            <div className="cmd-group">
+              <div className="cmd-label">群聊</div>
+              {matchedGroups.map((g) => (
+                <button
+                  key={g.id}
+                  className="cmd-item"
+                  onClick={() => {
+                    close()
+                    openGroups({ groupId: g.id })
+                  }}
+                >
+                  <UiIcon icon="lucide:users" size={14} />
+                  <span className="font-medium truncate">{g.name}</span>
+                  {g.activeRunId && <i className="grp-dot" title="运行中" />}
+                  <small className="truncate ml-auto">
+                    {DRIVER_META[g.driver]?.short ?? g.driver} · {g.members.length} 人 ·{' '}
+                    {g.messageCount} 条
+                  </small>
                 </button>
               ))}
             </div>

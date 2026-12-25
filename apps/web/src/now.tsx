@@ -219,7 +219,7 @@ export function Wall({
   initialMood: MuseMood | ''
   reset: () => void
 }) {
-  const { accounts, openAccount, openNewBatch, openNewAccount, now } = useFleet()
+  const { accounts, openAccount, openNewBatch, openNewAccount, openNewGroup, now } = useFleet()
   const [table, setTable] = useState(false)
   const [search, setSearch] = useState('')
   const [group, setGroup] = useState(initialGroup)
@@ -269,6 +269,24 @@ export function Wall({
     setPicked((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
 
   const allShownPicked = shown.length > 0 && shown.every((a) => picked.includes(a.accountId))
+
+  // 拉群协作：2–12 位且必须同驱动（群聊同驱动隔离）
+  const pickedAccounts = picked
+    .map((id) => accounts.find((account) => account.accountId === id))
+    .filter((account): account is Account => Boolean(account))
+  const pickedDrivers = [...new Set(pickedAccounts.map((account) => account.driver))]
+  const canGroupCollaborate =
+    picked.length >= 2 && picked.length <= 12 && pickedDrivers.length === 1
+  const groupBlockHint =
+    picked.length === 0
+      ? ''
+      : picked.length < 2
+        ? '拉群至少需要选择 2 位成员'
+        : picked.length > 12
+          ? '群聊最多支持 12 位成员'
+          : pickedDrivers.length > 1
+            ? '群聊仅支持同驱动账号，请勿混选不同驱动的成员'
+            : ''
 
   return (
     <>
@@ -383,6 +401,23 @@ export function Wall({
               全选空闲 ({shown.filter(canDispatch).length})
             </button>
             <span className="text-xs font-medium text-[var(--ink)]">已选 {picked.length}</span>
+            {groupBlockHint && (
+              <small className="text-[11px] text-[var(--ink-muted)]" title={groupBlockHint}>
+                {groupBlockHint}
+              </small>
+            )}
+            <button
+              className="tiny-btn"
+              disabled={!canGroupCollaborate}
+              title={canGroupCollaborate ? '用所选成员拉群协作' : groupBlockHint || '至少选择 2 位同驱动成员'}
+              onClick={() => {
+                if (!canGroupCollaborate) return
+                openNewGroup({ driver: pickedDrivers[0], members: picked })
+              }}
+            >
+              <UiIcon icon="lucide:users" size={12} />
+              拉群协作
+            </button>
             <button
               className="tiny-btn primary-mini"
               disabled={!picked.length}

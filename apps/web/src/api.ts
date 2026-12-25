@@ -1,9 +1,13 @@
 import type {
+  ConnectionState,
   ConnectorAccountInfo,
   ConnectorBatchTokensRequest,
   ConnectorBatchTokensResponse,
   CreateMuseGroupRequest,
+  DriverKind,
+  GroupMember,
   GroupMessage,
+  GroupMode,
   MuseGroup,
   PeerAcceptInviteRequest,
   PeerAccountOverview,
@@ -91,10 +95,7 @@ function nowMs(): number {
     : Date.now()
 }
 
-function withQuery(
-  path: string,
-  params: Record<string, string | number | undefined | null>,
-): string {
+function withQuery(path: string, params: Record<string, string | number | undefined | null>): string {
   const search = new URLSearchParams()
   for (const [key, value] of Object.entries(params)) {
     if (value === undefined || value === null || value === '') continue
@@ -198,10 +199,10 @@ export async function protocolChatBootstrap(
   const startedAt = nowMs()
   const limit = opts.limit ?? 20
   const sessionId = opts.sessionId?.trim() || undefined
-  const url = withQuery(
-    `/api/accounts/${encodeURIComponent(accountId)}/protocol/chat/bootstrap`,
-    { limit, sessionId },
-  )
+  const url = withQuery(`/api/accounts/${encodeURIComponent(accountId)}/protocol/chat/bootstrap`, {
+    limit,
+    sessionId,
+  })
   const res = await fetch(url)
   if (res.status === 404) {
     return fallbackProtocolChatBootstrap(accountId, { sessionId, limit }, startedAt)
@@ -396,32 +397,177 @@ export function protocolDeleteCustomConnector(accountId: string, connectorId: st
 }
 
 /* ---------------------------------------------------------------------------- *
- * Phase H — Multi-Muse Squad Group Chat ("拉群干活")
+ * Phase H + Phase I — Multi-Muse Squad Group Chat ("拉群干活")
+ *
+ * Local extension types so the web app stays 100% type-safe while the Phase I
+ * backend contract lands in `@muse/shared` (Codex). Every optional field is
+ * additive and backwards compatible with Phase H servers.
  * ---------------------------------------------------------------------------- */
 
-export function listGroups() {
-  return api<MuseGroup[]>('groups')
+/** Live progress snapshot for the currently running collaborative turn. */
+export interface GroupRunProgress {
+  runId: string
+  mode: GroupMode
+  rounds: number
+  currentRound: number
+  targetAccountIds: string[]
+  completed: number
+  failed: number
+  totalTurns: number
+  startedAt: string
 }
 
-export function createGroup(input: CreateMuseGroupRequest) {
-  return api<MuseGroup>('groups', input)
+/** `MuseGroup` + Phase I fields (rules / pin / archive / history window / live progress). */
+export type PhaseIGroup = MuseGroup & {
+  rules?: string
+  pinned?: boolean
+  archivedAt?: string | null
+  historyLimit?: number
+  runProgress?: GroupRunProgress | null
+}
+
+/** `GroupMessage` + Phase I retry lineage marker. */
+export type PhaseIGroupMessage = GroupMessage & { retryOf?: string | null }
+
+export type PhaseICreateMuseGroupRequest = CreateMuseGroupRequest & {
+  rules?: string
+  historyLimit?: number
+}
+
+export type PhaseIUpdateMuseGroupRequest = UpdateMuseGroupRequest & {
+  rules?: string
+  pinned?: boolean
+  archived?: boolean
+  historyLimit?: number
+}
+
+export type GroupPeerEdgeStatus =
+  'connected' | 'disconnected' | 'pending' | 'offline' | 'unsupported' | 'error'
+
+export interface GroupPeerMemberStatus {
+  accountId: string
+  accountName: string
+  connection: ConnectionState
+  museId: string | null
+  supported: boolean
+  availability: string
+  peerCount: number
+  pendingCount: number
+  error?: string | null
+}
+
+export interface GroupPeerEdge {
+  accountAId: string
+  accountAName: string
+  museAId: string | null
+  accountBId: string
+  accountBName: string
+  museBId: string | null
+  status: GroupPeerEdgeStatus
+  detail?: string
+}
+
+export interface GroupPeersMatrix {
+  groupId: string
+  driver: DriverKind
+  members: GroupPeerMemberStatus[]
+  edges: GroupPeerEdge[]
+  connectedPairs: number
+  totalPairs: number
+  syncedAt: string
+}
+
+export interface GroupMessageQuery {
+  limit?: number
+  beforeSeq?: number
+  afterSeq?: number
+  q?: string
+  accountId?: string
+  round?: number
+}
+
+/** Admin panel tabs. `network` is only offered for Protocol groups. */
+export type GroupAdminTab = 'members' | 'settings' | 'network'
+
+export type GroupView = 'console' | 'room'
+
+/** One-shot deep link into the Groups page (driven by a monotonically increasing nonce). */
+export interface GroupsIntent {
+  nonce: number
+  groupId?: string
+  panel?: GroupAdminTab | 'closed'
+  view?: GroupView
+}
+
+/** One-shot deep link into the Network (peers) page. */
+export interface NetworkIntent {
+  nonce: number
+  accountId?: string
+  meshAccountIds?: string[]
+}
+
+/** Prefill seed for the New Group modal (e.g. Fleet Wall "拉群协作"). */
+export interface NewGroupSeed {
+  driver?: DriverKind
+  members?: string[]
+  cloneFromId?: string
+  name?: string
+}
+
+/** Unsent composer draft persisted in the Groups container per group. */
+export interface RoomDraft {
+  text: string
+  mentions: string[]
+  /** `auto` = follow the group default mode. */
+  mode: 'auto' | GroupMode
+  /** `0` = follow the group default maxRounds. */
+  rounds: 0 | 1 | 2 | 3
+}
+
+/** Editable member row used by the admin members tab / new group modal. */
+export interface GroupMemberDraft {
+  accountId: string
+  accountName: string
+  driver: DriverKind
+  role: string
+  remoteSessionId?: string | null
+  museId?: string | null
+  status?: GroupMember['status']
+}
+
+export type GroupMutationOk = { ok: true; groupId: string }
+
+export function listGroups() {
+  return api<PhaseIGroup[]>('groups')
+}
+
+export function createGroup(input: PhaseICreateMuseGroupRequest) {
+  return api<PhaseIGroup>('groups', input)
 }
 
 export function getGroup(id: string) {
-  return api<MuseGroup>(`groups/${encodeURIComponent(id)}`)
+  return api<PhaseIGroup>(`groups/${encodeURIComponent(id)}`)
 }
 
-export function updateGroup(id: string, patch: UpdateMuseGroupRequest) {
-  return api<MuseGroup>(`groups/${encodeURIComponent(id)}`, patch, 'PATCH')
+export function updateGroup(id: string, patch: PhaseIUpdateMuseGroupRequest) {
+  return api<PhaseIGroup>(`groups/${encodeURIComponent(id)}`, patch, 'PATCH')
 }
 
 export function deleteGroup(id: string) {
   return api<{ ok: true; groupId: string }>(`groups/${encodeURIComponent(id)}`, undefined, 'DELETE')
 }
 
-export function listGroupMessages(id: string, limit?: number) {
-  const qs = limit ? `?limit=${encodeURIComponent(String(limit))}` : ''
-  return api<GroupMessage[]>(`groups/${encodeURIComponent(id)}/messages${qs}`)
+export function listGroupMessages(id: string, opts?: number | GroupMessageQuery) {
+  const query: GroupMessageQuery = typeof opts === 'number' ? { limit: opts } : (opts ?? {})
+  const qs = withQuery('', {
+    limit: query.limit,
+    beforeSeq: query.beforeSeq,
+    afterSeq: query.afterSeq,
+    q: query.q,
+    accountId: query.accountId,
+    round: query.round,
+  })
+  return api<PhaseIGroupMessage[]>(`groups/${encodeURIComponent(id)}/messages${qs}`)
 }
 
 export function sendGroupMessage(id: string, input: SendGroupMessageRequest) {
@@ -432,14 +578,55 @@ export function sendGroupMessage(id: string, input: SendGroupMessageRequest) {
 }
 
 export function abortGroupRun(id: string) {
+  // Explicit `{}` body: `api()` only sends POST when a body is provided.
   return api<{ ok: true; groupId: string; aborted: boolean }>(
     `groups/${encodeURIComponent(id)}/abort`,
-    undefined,
+    {},
   )
 }
 
 export function groupExportUrl(id: string) {
   return `/api/groups/${encodeURIComponent(id)}/export`
+}
+
+/** Phase I — clone a group (members, roles, rules & settings). */
+export function cloneGroup(id: string, input: { name?: string } = {}) {
+  return api<PhaseIGroup>(`groups/${encodeURIComponent(id)}/clone`, input)
+}
+
+/** Phase I — wipe every message in a group, optionally resetting Protocol sessions too. */
+export function clearGroupMessages(id: string, resetSessions = false) {
+  return api<GroupMutationOk & { deleted?: number; resetSessions?: boolean }>(
+    `groups/${encodeURIComponent(id)}/messages${resetSessions ? '?resetSessions=true' : ''}`,
+    undefined,
+    'DELETE',
+  )
+}
+
+/** Phase I — reset Protocol session bindings for one member or the whole group. */
+export function resetGroupSessions(id: string, input: { scope: 'all' | 'member'; accountId?: string }) {
+  return api<GroupMutationOk & { scope: 'all' | 'member'; reset?: number }>(
+    `groups/${encodeURIComponent(id)}/sessions/reset`,
+    input,
+  )
+}
+
+/** Phase I — retry a failed Muse reply. */
+export function retryGroupMessage(id: string, messageId: string) {
+  return api<GroupMutationOk & { messageId: string; runId?: string }>(
+    `groups/${encodeURIComponent(id)}/messages/${encodeURIComponent(messageId)}/retry`,
+    {},
+  )
+}
+
+/** Phase I — pairwise Muse Network connectivity matrix for a Protocol group. */
+export function getGroupPeersMatrix(id: string) {
+  return api<GroupPeersMatrix>(`groups/${encodeURIComponent(id)}/peers`)
+}
+
+/** Phase I — one-click Auto-Mesh among all (Protocol) members of a group. */
+export function autoMeshGroupPeers(id: string) {
+  return api<PeerAutoMeshResponse>(`groups/${encodeURIComponent(id)}/auto-mesh`, {})
 }
 
 /* ---------------------------------------------------------------------------- *

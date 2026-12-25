@@ -11,10 +11,11 @@ import '@fontsource/jetbrains-mono/600.css'
 import '@fontsource/noto-sans-sc/400.css'
 import '@fontsource/noto-sans-sc/500.css'
 import '@fontsource/noto-sans-sc/700.css'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { QueryClientProvider } from '@tanstack/react-query'
 import type { Account, Approval, Settings, SSEEvent } from '@muse/shared'
+import type { GroupsIntent, NetworkIntent, NewGroupSeed } from './api'
 import {
   client,
   Context,
@@ -32,23 +33,32 @@ import { AccountDrawer, Wall } from './now'
 import { Approvals, Batches, Today } from './views'
 import { AssistantDock, CommandPalette, NewAccount, NewBatch, Preferences } from './panels'
 import { PromptSkillHub } from './promptHub'
-import { Network } from './network'
+import { Groups, type NewGroupRequest } from './groups'
+import { Peers } from './peers'
 import './style.css'
+import './networkShared.css'
+import './groups.css'
+import './peers.css'
 
-const pages = [
-  { label: '运行总览', icon: 'lucide:gauge' },
-  { label: '舰队墙', icon: 'lucide:layout-grid' },
-  { label: '批次任务', icon: 'lucide:kanban' },
-  { label: '今日复盘', icon: 'lucide:calendar-days' },
-  { label: '群聊互联', icon: 'lucide:network' },
-  { label: '审批箱', icon: 'lucide:shield-check' },
+type PageId = 'overview' | 'fleet' | 'batches' | 'today' | 'groups' | 'network' | 'approvals'
+
+// 7 independent top-level sections. INVARIANT: `approvals` MUST stay the last <button>
+// inside <nav> (smoke.mjs relies on `nav button.last()`); in-page switches use role="tablist".
+const pages: Array<{ id: PageId; label: string; icon: string }> = [
+  { id: 'overview', label: '运行总览', icon: 'lucide:gauge' },
+  { id: 'fleet', label: '舰队墙', icon: 'lucide:layout-grid' },
+  { id: 'batches', label: '批次任务', icon: 'lucide:kanban' },
+  { id: 'today', label: '今日复盘', icon: 'lucide:calendar-days' },
+  { id: 'groups', label: '群聊', icon: 'lucide:users' },
+  { id: 'network', label: '互联', icon: 'lucide:network' },
+  { id: 'approvals', label: '审批箱', icon: 'lucide:shield-check' },
 ]
 
 function App() {
   const { data: accounts = [], error } = useData<Account[]>('accounts')
   const { data: approvals = [] } = useData<Approval[]>('approvals')
   const { data: settings } = useData<Settings>('settings')
-  const [page, setPage] = useState(0)
+  const [page, setPage] = useState<PageId>('overview')
   const [preset, setPreset] = useState<FleetPreset>('all')
   const [fleetGroup, setFleetGroup] = useState('')
   const [fleetMood, setFleetMood] = useState<MuseMood | ''>('')
@@ -57,6 +67,10 @@ function App() {
   const [selected, setSelected] = useState<{ id: string; date?: string } | null>(null)
   const [modal, setModal] = useState<'' | 'new' | 'prefs' | 'account' | 'cmd' | 'prompts'>('')
   const [batchDraft, setBatchDraft] = useState<BatchDraft | undefined>(undefined)
+  const [groupsIntent, setGroupsIntent] = useState<GroupsIntent | null>(null)
+  const [newGroupRequest, setNewGroupRequest] = useState<NewGroupRequest | null>(null)
+  const [networkIntent, setNetworkIntent] = useState<NetworkIntent | null>(null)
+  const nonceRef = useRef(0)
   const [agentOpen, setAgentOpen] = useState(false)
   const [live, setLive] = useState(false)
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null)
@@ -125,11 +139,15 @@ function App() {
       }
       if (event.type === 'group_update') {
         // Multi-Muse group chat & collaborative run progress:
-        // refresh the group roster and that group's message stream immediately.
+        // refresh the group list, that group's detail (runProgress / member status)
+        // and message stream immediately; drop caches when the group is deleted.
         void client.invalidateQueries({ queryKey: ['groups'] })
         if (event.kind === 'deleted') {
           client.removeQueries({ queryKey: ['group-messages', event.groupId] })
+          client.removeQueries({ queryKey: ['group', event.groupId] })
+          client.removeQueries({ queryKey: ['group-peers', event.groupId] })
         } else {
+          void client.invalidateQueries({ queryKey: ['group', event.groupId] })
           void client.invalidateQueries({ queryKey: ['group-messages', event.groupId] })
         }
         return
@@ -143,9 +161,7 @@ function App() {
             // Properly match date-parameterized account timeline keys and recent events
             if (event.resource === 'daily')
               return (
-                key.startsWith('activity') ||
-                key.includes('/events') ||
-                key.startsWith('events/recent')
+                key.startsWith('activity') || key.includes('/events') || key.startsWith('events/recent')
               )
             if (event.resource === 'batches')
               return key.startsWith('tasks/') || key.startsWith('batches')
@@ -181,14 +197,20 @@ function App() {
 
   const openBatch = useCallback((id: string) => {
     setBatch(id)
-    setPage(2)
+    setPage('batches')
+  }, [])
+
+  const resetFleetFilter = useCallback(() => {
+    setPreset('all')
+    setFleetGroup('')
+    setFleetMood('')
   }, [])
 
   const openFleet = useCallback((opts?: FleetFilter) => {
     setPreset(opts?.preset ?? 'all')
     setFleetGroup(opts?.group ?? '')
     setFleetMood(opts?.mood ?? '')
-    setPage(1)
+    setPage('fleet')
   }, [])
 
   const openNewBatch = useCallback((draft?: BatchDraft) => {
@@ -198,16 +220,36 @@ function App() {
 
   const openAccount = useCallback((id: string, date?: string) => setSelected({ id, date }), [])
   const openTask = useCallback((id: string) => setTask(id), [])
-  const openBatches = useCallback(() => setPage(2), [])
-  const openApprovals = useCallback(() => setPage(5), [])
-  const openToday = useCallback(() => setPage(3), [])
-  const openOverview = useCallback(() => setPage(0), [])
+  const openBatches = useCallback(() => setPage('batches'), [])
+  const openApprovals = useCallback(() => setPage('approvals'), [])
+  const openToday = useCallback(() => setPage('today'), [])
+  const openOverview = useCallback(() => setPage('overview'), [])
+
+  // Phase I one-shot deep links (nonce-driven so repeated calls always re-trigger).
+  const openGroups = useCallback((intent?: Omit<GroupsIntent, 'nonce'>) => {
+    setPage('groups')
+    setGroupsIntent({ ...intent, nonce: ++nonceRef.current })
+  }, [])
+  const openNewGroup = useCallback((seed?: NewGroupSeed) => {
+    setPage('groups')
+    setNewGroupRequest({ nonce: ++nonceRef.current, seed })
+  }, [])
+  const openNetwork = useCallback((opts?: Omit<NetworkIntent, 'nonce'>) => {
+    setPage('network')
+    setNetworkIntent({ ...opts, nonce: ++nonceRef.current })
+  }, [])
+
   const openNewAccount = useCallback(() => setModal('account'), [])
   const openCommand = useCallback(() => setModal('cmd'), [])
-  const resetFleetFilter = useCallback(() => {
-    setPreset('all')
-    setFleetGroup('')
-    setFleetMood('')
+
+  const handleGroupsIntent = useCallback((nonce: number) => {
+    setGroupsIntent((current) => (current && current.nonce === nonce ? null : current))
+  }, [])
+  const handleNewGroupRequest = useCallback((nonce: number) => {
+    setNewGroupRequest((current) => (current && current.nonce === nonce ? null : current))
+  }, [])
+  const handleNetworkIntent = useCallback((nonce: number) => {
+    setNetworkIntent((current) => (current && current.nonce === nonce ? null : current))
   }, [])
 
   const contextValue = useMemo(
@@ -229,6 +271,9 @@ function App() {
       openApprovals,
       openToday,
       openOverview,
+      openGroups,
+      openNewGroup,
+      openNetwork,
       openNewBatch,
       openNewAccount,
       openCommand,
@@ -251,6 +296,9 @@ function App() {
       openApprovals,
       openToday,
       openOverview,
+      openGroups,
+      openNewGroup,
+      openNetwork,
       openNewBatch,
       openNewAccount,
       openCommand,
@@ -260,12 +308,14 @@ function App() {
   const shortcutHint =
     typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘K' : 'Ctrl+K'
   const contextLabel =
-    page === 2 && batch ? `批次 ${batch.slice(0, 8)}` : pages[page]?.label ?? '全局'
+    page === 'batches' && batch
+      ? `批次 ${batch.slice(0, 8)}`
+      : (pages.find((item) => item.id === page)?.label ?? '全局')
 
   return (
     <Context.Provider value={contextValue}>
       <header>
-        <button className="brand" onClick={() => setPage(0)}>
+        <button className="brand" onClick={() => setPage('overview')}>
           <span className="brand-mark" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 18 18" fill="none">
               <path
@@ -278,36 +328,28 @@ function App() {
           <span className="brand-meta">OS // STUDIO</span>
         </button>
 
-        <nav>
-          {pages.map(({ label, icon }, i) => (
+        <nav aria-label="一级导航">
+          {pages.map(({ id, label, icon }, i) => (
             <button
-              className={page === i ? 'current' : ''}
-              key={label}
+              className={page === id ? 'current' : ''}
+              key={id}
               onClick={() => {
-                setPage(i)
-                if (i !== 1) {
-                  setPreset('all')
-                  setFleetGroup('')
-                  setFleetMood('')
-                }
+                setPage(id)
+                if (id !== 'fleet') resetFleetFilter()
               }}
             >
               <span className="nav-idx" aria-hidden="true">
-                0{i + 1}
+                {String(i + 1).padStart(2, '0')}
               </span>
               <UiIcon icon={icon} size={14} />
               {label}
-              {i === 5 && pendingApprovalItems > 0 && <em>{pendingApprovalItems}</em>}
+              {id === 'approvals' && pendingApprovalItems > 0 && <em>{pendingApprovalItems}</em>}
             </button>
           ))}
         </nav>
 
         <div className="actions">
-          <button
-            className="cmd-trigger"
-            aria-label="命令面板"
-            onClick={() => setModal('cmd')}
-          >
+          <button className="cmd-trigger" aria-label="命令面板" onClick={() => setModal('cmd')}>
             <UiIcon icon="lucide:search" size={13} />
             <span className="hidden md:inline">搜索</span>
             <kbd>{shortcutHint}</kbd>
@@ -364,21 +406,28 @@ function App() {
             </div>
           )}
 
-          {page === 0 ? (
+          {page === 'overview' ? (
             <Overview />
-          ) : page === 1 ? (
+          ) : page === 'fleet' ? (
             <Wall
               preset={preset}
               initialGroup={fleetGroup}
               initialMood={fleetMood}
               reset={resetFleetFilter}
             />
-          ) : page === 2 ? (
+          ) : page === 'batches' ? (
             <Batches selected={batch} select={setBatch} />
-          ) : page === 3 ? (
+          ) : page === 'today' ? (
             <Today />
-          ) : page === 4 ? (
-            <Network />
+          ) : page === 'groups' ? (
+            <Groups
+              intent={groupsIntent}
+              newGroupRequest={newGroupRequest}
+              onIntentHandled={handleGroupsIntent}
+              onNewGroupHandled={handleNewGroupRequest}
+            />
+          ) : page === 'network' ? (
+            <Peers intent={networkIntent} onIntentHandled={handleNetworkIntent} />
           ) : (
             <Approvals />
           )}
@@ -387,7 +436,7 @@ function App() {
         <AssistantDock
           expanded={agentOpen}
           setExpanded={setAgentOpen}
-          batchId={page === 2 ? batch || undefined : undefined}
+          batchId={page === 'batches' ? batch || undefined : undefined}
           contextLabel={contextLabel}
           openPromptHub={() => setModal('prompts')}
         />
@@ -405,9 +454,7 @@ function App() {
         />
       )}
       {modal === 'account' && <NewAccount close={() => setModal('')} />}
-      {modal === 'prefs' && settings && (
-        <Preferences settings={settings} close={() => setModal('')} />
-      )}
+      {modal === 'prefs' && settings && <Preferences settings={settings} close={() => setModal('')} />}
       {account && (
         <AccountDrawer
           key={account.accountId}
